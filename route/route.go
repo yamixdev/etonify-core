@@ -162,7 +162,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 		conn = tracker.RoutedConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
 	}
 	ctx = interrupt.ContextWithIsExternalConnection(ctx)
-	onClose, err = registerInterrupt(chain, N.NetworkTCP, conn, onClose)
+	ctx, onClose, err = registerInterrupt(ctx, chain, N.NetworkTCP, conn, onClose)
 	if err != nil {
 		conn.Close()
 		return err
@@ -297,7 +297,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		conn = newFakeIPNATPacketConn(bufio.NewNetPacketConn(conn), metadata.OriginDestination, metadata.Destination)
 	}
 	ctx = interrupt.ContextWithIsExternalConnection(ctx)
-	onClose, err = registerInterrupt(chain, N.NetworkUDP, conn, onClose)
+	ctx, onClose, err = registerInterrupt(ctx, chain, N.NetworkUDP, conn, onClose)
 	if err != nil {
 		conn.Close()
 		return err

@@ -1,6 +1,7 @@
 package route
 
 import (
+	"context"
 	"io"
 	"strings"
 
@@ -38,24 +39,38 @@ func resolveOutbound(outbound adapter.Outbound, network string) ([]adapter.Outbo
 	return chain, nil
 }
 
-func registerInterrupt(chain []adapter.Outbound, network string, closer io.Closer, onClose N.CloseHandlerFunc) (N.CloseHandlerFunc, error) {
+type outboundInterrupt struct {
+	io.Closer
+	cancel context.CancelFunc
+}
+
+func (i outboundInterrupt) Close() error {
+	i.cancel()
+	return i.Closer.Close()
+}
+
+func registerInterrupt(ctx context.Context, chain []adapter.Outbound, network string, closer io.Closer, onClose N.CloseHandlerFunc) (context.Context, N.CloseHandlerFunc, error) {
+	if len(chain) < 2 {
+		return ctx, onClose, nil
+	}
+	dialContext, cancel := context.WithCancel(ctx)
+	interrupt := outboundInterrupt{Closer: closer, cancel: cancel}
 	var removers []func()
 	for _, outbound := range chain {
 		group, isGroup := outbound.(adapter.OutboundGroup)
 		if isGroup {
-			removers = append(removers, group.AttachConnection(closer))
+			removers = append(removers, group.AttachConnection(interrupt))
 		}
 	}
 	if !outboundChainSelected(chain, network) {
+		cancel()
 		for _, remove := range removers {
 			remove()
 		}
-		return nil, E.New("outbound selection changed before dispatch")
+		return ctx, onClose, E.New("outbound selection changed before dispatch")
 	}
-	if len(removers) == 0 {
-		return onClose, nil
-	}
-	return N.AppendClose(onClose, func(error) {
+	return dialContext, N.AppendClose(onClose, func(error) {
+		cancel()
 		for _, remove := range removers {
 			remove()
 		}

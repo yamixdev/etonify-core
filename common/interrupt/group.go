@@ -56,6 +56,14 @@ func (g *Group) NewSingPacketConn(conn N.PacketConn, isExternal bool) N.PacketCo
 }
 
 func (g *Group) Interrupt(interruptExternalConnections bool) {
+	for _, closer := range g.Detach(interruptExternalConnections) {
+		_ = closer.Close()
+	}
+}
+
+// Detach removes the connections from the group so the caller can close them
+// after publishing a new selection and releasing its lock.
+func (g *Group) Detach(interruptExternalConnections bool) []io.Closer {
 	g.access.Lock()
 	var closers []io.Closer
 	for element := g.connections.Front(); element != nil; {
@@ -67,7 +75,5 @@ func (g *Group) Interrupt(interruptExternalConnections bool) {
 		element = nextElement
 	}
 	g.access.Unlock()
-	for _, closer := range closers {
-		_ = closer.Close()
-	}
+	return closers
 }

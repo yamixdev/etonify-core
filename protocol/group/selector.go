@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -38,6 +39,9 @@ type Selector struct {
 	defaultTag                   string
 	outbounds                    map[string]adapter.Outbound
 	selected                     common.TypedValue[adapter.Outbound]
+	selectionCommandAccess       sync.Mutex
+	selectionAccess              sync.Mutex
+	selectionGeneration          uint64
 	history                      *urltest.HistoryStorage
 	interruptGroup               *interrupt.Group
 	interruptExternalConnections bool
@@ -118,6 +122,8 @@ func (s *Selector) Selected(network string) adapter.Outbound {
 }
 
 func (s *Selector) AttachConnection(closer io.Closer) func() {
+	s.selectionAccess.Lock()
+	defer s.selectionAccess.Unlock()
 	return s.interruptGroup.Add(closer, true)
 }
 
@@ -134,8 +140,21 @@ func (s *Selector) SelectOutbound(tag string) bool {
 	if !loaded {
 		return false
 	}
-	if s.selected.Swap(detour) == detour {
+	s.selectionCommandAccess.Lock()
+	defer s.selectionCommandAccess.Unlock()
+	// Keep attachment and selection atomic, then allow new traffic while old
+	// connections close and the choice is saved.
+	s.selectionAccess.Lock()
+	if s.selected.Load() == detour {
+		s.selectionAccess.Unlock()
 		return true
+	}
+	closers := s.interruptGroup.Detach(s.interruptExternalConnections)
+	s.selected.Store(detour)
+	s.selectionGeneration++
+	s.selectionAccess.Unlock()
+	for _, closer := range closers {
+		_ = closer.Close()
 	}
 	if s.Tag() != "" {
 		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
@@ -146,7 +165,6 @@ func (s *Selector) SelectOutbound(tag string) bool {
 			}
 		}
 	}
-	s.interruptGroup.Interrupt(s.interruptExternalConnections)
 	if s.history != nil {
 		s.history.NotifyUpdated()
 	}
@@ -154,19 +172,45 @@ func (s *Selector) SelectOutbound(tag string) bool {
 }
 
 func (s *Selector) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	conn, err := s.selected.Load().DialContext(ctx, network, destination)
+	outbound, generation := s.dialSelection()
+	conn, err := outbound.DialContext(ctx, network, destination)
 	if err != nil {
 		return nil, err
 	}
-	return s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+	external := interrupt.IsExternalConnectionFromContext(ctx)
+	s.selectionAccess.Lock()
+	if generation == s.selectionGeneration || (external && !s.interruptExternalConnections) {
+		tracked := s.interruptGroup.NewConn(conn, external)
+		s.selectionAccess.Unlock()
+		return tracked, nil
+	}
+	s.selectionAccess.Unlock()
+	_ = conn.Close()
+	return nil, net.ErrClosed
 }
 
 func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	conn, err := s.selected.Load().ListenPacket(ctx, destination)
+	outbound, generation := s.dialSelection()
+	conn, err := outbound.ListenPacket(ctx, destination)
 	if err != nil {
 		return nil, err
 	}
-	return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+	external := interrupt.IsExternalConnectionFromContext(ctx)
+	s.selectionAccess.Lock()
+	if generation == s.selectionGeneration || (external && !s.interruptExternalConnections) {
+		tracked := s.interruptGroup.NewPacketConn(conn, external)
+		s.selectionAccess.Unlock()
+		return tracked, nil
+	}
+	s.selectionAccess.Unlock()
+	_ = conn.Close()
+	return nil, net.ErrClosed
+}
+
+func (s *Selector) dialSelection() (adapter.Outbound, uint64) {
+	s.selectionAccess.Lock()
+	defer s.selectionAccess.Unlock()
+	return s.selected.Load(), s.selectionGeneration
 }
 
 func RealTag(detour adapter.Outbound, network string) string {

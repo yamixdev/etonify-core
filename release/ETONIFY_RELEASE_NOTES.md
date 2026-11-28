@@ -1,5 +1,11 @@
 ## Etonify Core 1.15 alpha test base
 
+### 1.15.0-alpha.10-etonify.10
+
+- Cancel obsolete connections and dials on selector changes while allowing new traffic to use the selected outbound.
+- Backport AnyTLS write deadline synchronization, invalid IPSet address handling, and validation of unavailable gVisor stacks.
+- Backport UDP NAT refresh, UDP flow tracker ordering, UDP buffer headroom, buffer lifetime, and recoverable TUN I/O fixes.
+
 ### 1.15.0-alpha.10-etonify.9
 
 - Backport the Go-stack TCP splice fix for buffers that reference unmapped memory.

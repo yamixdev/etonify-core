@@ -1,6 +1,7 @@
 package route
 
 import (
+	"context"
 	"io"
 	"testing"
 
@@ -93,12 +94,13 @@ func TestRegisterInterruptAttachesEveryNestedGroupAndDetachesOnClose(t *testing.
 	outer := &routeTestGroup{routeTestOutbound: &routeTestOutbound{tag: "outer"}, tcp: inner}
 	closer := &routeTestCloser{}
 	called := false
-	onClose, err := registerInterrupt([]adapter.Outbound{outer, inner, leaf}, N.NetworkTCP, closer, func(error) { called = true })
+	dialContext, onClose, err := registerInterrupt(context.Background(), []adapter.Outbound{outer, inner, leaf}, N.NetworkTCP, closer, func(error) { called = true })
 	require.NoError(t, err)
 	require.Len(t, outer.attached, 1)
 	require.Len(t, inner.attached, 1)
 
 	inner.Interrupt()
+	require.ErrorIs(t, dialContext.Err(), context.Canceled)
 	require.Equal(t, 1, closer.closed)
 	onClose(nil)
 	require.True(t, called)
@@ -115,7 +117,7 @@ func TestRegisterInterruptRejectsSelectionChangedBeforeAttachment(t *testing.T) 
 		group.Interrupt()
 	}
 	closer := &routeTestCloser{}
-	_, err := registerInterrupt([]adapter.Outbound{group, oldLeaf}, N.NetworkTCP, closer, nil)
+	_, _, err := registerInterrupt(context.Background(), []adapter.Outbound{group, oldLeaf}, N.NetworkTCP, closer, nil)
 	require.ErrorContains(t, err, "changed")
 	require.Empty(t, group.attached)
 }
