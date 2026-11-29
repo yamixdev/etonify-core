@@ -16,3 +16,22 @@ type URLTestOutboundOptions struct {
 	IdleTimeout               badoption.Duration `json:"idle_timeout,omitempty"`
 	InterruptExistConnections bool               `json:"interrupt_exist_connections,omitempty"`
 }
+
+type ProfileOutboundOptions struct {
+	Default string `json:"default" reference:"outbound"`
+	Rules   []Rule `json:"rules,omitempty"`
+}
+
+type ProfileBalancerOutboundOptions struct {
+	Outbounds []string             `json:"outbounds" reference:"outbound"`
+	Fallback  string               `json:"fallback,omitempty" reference:"outbound"`
+	Strategy  string               `json:"strategy,omitempty"`
+	URL       string               `json:"url,omitempty"`
+	Interval  badoption.Duration   `json:"interval,omitempty"`
+	Timeout   badoption.Duration   `json:"timeout,omitempty"`
+	Sampling  int                  `json:"sampling,omitempty"`
+	Expected  int                  `json:"expected,omitempty"`
+	MaxRTT    badoption.Duration   `json:"max_rtt,omitempty"`
+	Tolerance float64              `json:"tolerance,omitempty"`
+	Baselines []badoption.Duration `json:"baselines,omitempty"`
+}

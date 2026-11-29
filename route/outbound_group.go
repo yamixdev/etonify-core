@@ -22,6 +22,9 @@ func resolveOutbound(outbound adapter.Outbound, network string) ([]adapter.Outbo
 		if !isGroup {
 			break
 		}
+		if _, contextual := group.(adapter.ContextualOutboundGroup); contextual {
+			break
+		}
 		selected := group.Selected(network)
 		if selected == nil {
 			return nil, E.New(strings.ToUpper(network), " is not supported by outbound: ", group.Tag())

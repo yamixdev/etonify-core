@@ -1,5 +1,11 @@
 ## Etonify Core 1.15 alpha test base
 
+### 1.15.0-alpha.10-etonify.11
+
+- Add provider profiles that route individual flows to their configured outbound or balancer.
+- Keep probe history isolated for each balancer and use the configured fallback when its primary outbounds cannot serve a transport.
+- Preserve selector interruption and Android latency reporting for provider profiles.
+
 ### 1.15.0-alpha.10-etonify.10
 
 - Cancel obsolete connections and dials on selector changes while allowing new traffic to use the selected outbound.

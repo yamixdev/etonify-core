@@ -23,6 +23,34 @@ func TestEtonifyConfigCorpus(t *testing.T) {
 		),
 		"typed DNS presets": etonifyDNSPresetConfig(),
 		"FakeIP route":      etonifyFakeIPConfig(),
+		"provider profile": etonifyConfig(
+			nil,
+			[]any{
+				map[string]any{"type": "selector", "tag": "select", "outbounds": []string{"provider"}},
+				map[string]any{
+					"type": "profile", "tag": "provider", "default": "general",
+					"rules": []any{
+						map[string]any{"network": "udp", "outbound": "udp"},
+						map[string]any{
+							"type": "logical", "mode": "and", "outbound": "reject",
+							"rules": []any{
+								map[string]any{"domain_suffix": "sample.example"},
+								map[string]any{"port": 443},
+							},
+						},
+					},
+				},
+				map[string]any{
+					"type": "profile-balancer", "tag": "general", "strategy": "leastload",
+					"outbounds": []string{"tcp"}, "fallback": "reject",
+					"url": "https://example.com/", "interval": "1m", "timeout": "10s", "sampling": 3,
+					"baselines": []string{"250ms"}, "max_rtt": "1s", "expected": 2, "tolerance": 0.5,
+				},
+				map[string]any{"type": "socks", "tag": "tcp", "server": "192.0.2.1", "server_port": 1080},
+				map[string]any{"type": "socks", "tag": "udp", "server": "192.0.2.2", "server_port": 1080},
+				map[string]any{"type": "block", "tag": "reject"},
+			},
+		),
 		"XHTTP and VLESS Encryption": etonifyConfig(
 			nil,
 			[]any{

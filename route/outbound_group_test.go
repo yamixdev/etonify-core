@@ -81,6 +81,22 @@ func TestResolveOutboundFollowsNestedGroupsPerNetwork(t *testing.T) {
 	require.Equal(t, []adapter.Outbound{outer, inner, udp}, udpChain)
 }
 
+type routeTestContextualGroup struct{ *routeTestGroup }
+
+func (*routeTestContextualGroup) UsesDialContextSelection() {}
+
+func TestResolveOutboundLeavesContextualGroupForFlowDispatch(t *testing.T) {
+	tcp := &routeTestOutbound{tag: "tcp-node", networks: []string{N.NetworkTCP}}
+	profile := &routeTestContextualGroup{&routeTestGroup{
+		routeTestOutbound: &routeTestOutbound{tag: "provider", networks: []string{N.NetworkTCP, N.NetworkUDP}},
+		tcp:               tcp,
+	}}
+	outer := &routeTestGroup{routeTestOutbound: &routeTestOutbound{tag: "select"}, tcp: profile}
+	chain, err := resolveOutbound(outer, N.NetworkTCP)
+	require.NoError(t, err)
+	require.Equal(t, []adapter.Outbound{outer, profile}, chain)
+}
+
 func TestResolveOutboundRejectsUnsupportedNestedSelection(t *testing.T) {
 	tcp := &routeTestOutbound{tag: "tcp-node", networks: []string{N.NetworkTCP}}
 	group := &routeTestGroup{routeTestOutbound: &routeTestOutbound{tag: "selected"}, tcp: tcp}

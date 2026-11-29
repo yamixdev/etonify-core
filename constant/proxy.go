@@ -49,8 +49,10 @@ const (
 )
 
 const (
-	TypeSelector = "selector"
-	TypeURLTest  = "urltest"
+	TypeSelector        = "selector"
+	TypeURLTest         = "urltest"
+	TypeProfile         = "profile"
+	TypeProfileBalancer = "profile-balancer"
 )
 
 func ProxyDisplayName(proxyType string) string {

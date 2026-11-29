@@ -39,6 +39,7 @@ type etonifyCapabilitySet struct {
 	SupportsURLTestHandoff                  bool     `json:"supports_url_test_handoff"`
 	SupportsLiveURLTestExclusions           bool     `json:"supports_live_url_test_exclusions"`
 	SupportsConfigCheck                     bool     `json:"supports_config_check"`
+	SupportsProviderProfiles                bool     `json:"supports_provider_profiles"`
 	SupportsCloseConnections                bool     `json:"supports_close_connections"`
 	SupportsRealitySpiderX                  bool     `json:"supports_reality_spider_x"`
 	SupportsXHTTP                           bool     `json:"supports_xhttp"`
@@ -87,6 +88,7 @@ func EtonifyCapabilities() string {
 		SupportsURLTestHandoff:            true,
 		SupportsLiveURLTestExclusions:     true,
 		SupportsConfigCheck:               true,
+		SupportsProviderProfiles:          true,
 		SupportsCloseConnections:          true,
 		SupportsRealitySpiderX:            true,
 		SupportsXHTTP:                     true,

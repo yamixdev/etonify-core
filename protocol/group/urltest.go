@@ -243,6 +243,10 @@ type URLTestGroup struct {
 	eligibilityRevision          uint64
 	interruptGroup               *interrupt.Group
 	interruptExternalConnections bool
+	autonomous                   bool
+	afterTest                    func()
+	probeTimeout                 time.Duration
+	probeHistory                 urlTestProbeHistory
 	access                       sync.Mutex
 	updateAccess                 sync.Mutex
 	ticker                       *time.Ticker
@@ -296,7 +300,7 @@ func (g *URLTestGroup) PostStart() {
 	}
 	g.started = true
 	g.lastActive.Store(time.Now())
-	if !g.history.ExternallyManaged() {
+	if g.autonomous || !g.history.ExternallyManaged() {
 		go g.CheckOutbounds(g.ctx, false)
 	}
 }
@@ -307,7 +311,7 @@ func (g *URLTestGroup) Touch() {
 	if !g.started {
 		return
 	}
-	if g.history.ExternallyManaged() {
+	if !g.autonomous && g.history.ExternallyManaged() {
 		g.lastActive.Store(time.Now())
 		return
 	}
@@ -461,8 +465,12 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 		return make(map[string]uint16), nil
 	}
 	defer g.checking.Store(false)
-	result := URLTestOutbounds(ctx, g.outbound, g.history, g.logger, g.outbounds, g.link, g.interval, force)
-	g.performUpdateCheck()
+	result := urlTestOutbounds(ctx, g.outbound, g.history, g.probeHistory, g.logger, g.outbounds, g.link, g.interval, g.probeTimeout, force)
+	if g.afterTest != nil {
+		g.afterTest()
+	} else {
+		g.performUpdateCheck()
+	}
 	return result, nil
 }
 
@@ -471,13 +479,20 @@ type urlTestResult struct {
 	err   error
 }
 
+type urlTestProbeHistory interface {
+	LoadURLTestHistoryForGeneration(tag string, generation uint64) *adapter.URLTestHistory
+	StoreForEligibility(generation, revision uint64, tag string, history *adapter.URLTestHistory) bool
+}
+
 type urlTestBatch struct {
 	ctx                 context.Context
 	networkGeneration   uint64
 	eligibilityRevision uint64
 	outbound            adapter.OutboundManager
 	history             *urltest.HistoryStorage
+	probeHistory        urlTestProbeHistory
 	logger              log.Logger
+	timeout             time.Duration
 	batch               *batch.Batch[any]
 	checked             map[string]bool
 	groups              []adapter.OutboundGroup
@@ -486,6 +501,16 @@ type urlTestBatch struct {
 }
 
 func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
+	return urlTestOutbounds(ctx, outboundManager, history, nil, logger, outbounds, link, interval, 0, force)
+}
+
+func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, probeHistory urlTestProbeHistory, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, timeout time.Duration, force bool) map[string]uint16 {
+	if timeout == 0 {
+		timeout = C.TCPTimeout
+	}
+	if probeHistory == nil {
+		probeHistory = history
+	}
 	revision, eligibilityContext := history.Eligibility()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -498,7 +523,9 @@ func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
 		eligibilityRevision: revision,
 		outbound:            outboundManager,
 		history:             history,
+		probeHistory:        probeHistory,
 		logger:              logger,
+		timeout:             timeout,
 		batch:               b,
 		checked:             make(map[string]bool),
 		result:              make(map[string]uint16),
@@ -542,13 +569,13 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 			if b.history.IsExcluded(tag) {
 				continue
 			}
-			history := b.history.LoadCurrentURLTestHistory(tag)
+			history := b.probeHistory.LoadURLTestHistoryForGeneration(tag, b.networkGeneration)
 			if !force && history != nil && time.Since(history.Time) < interval {
 				continue
 			}
 			b.checked[tag] = true
 			b.batch.Go(tag, func() (any, error) {
-				testCtx, cancel := context.WithTimeout(b.ctx, C.TCPTimeout)
+				testCtx, cancel := context.WithTimeout(b.ctx, b.timeout)
 				if b.ctx.Err() != nil || b.history.IsExcluded(tag) || b.history.Generation() != b.networkGeneration {
 					cancel()
 					return nil, nil
@@ -570,13 +597,13 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 						return nil, nil
 					}
 					b.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)
-					b.history.StoreForEligibility(b.networkGeneration, b.eligibilityRevision, tag, &adapter.URLTestHistory{
+					b.probeHistory.StoreForEligibility(b.networkGeneration, b.eligibilityRevision, tag, &adapter.URLTestHistory{
 						Time: time.Now(), Status: adapter.URLTestStatusUnavailable,
 						Error: "URL test failed", ErrorCode: "network",
 					})
 				} else {
 					b.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms")
-					stored := b.history.StoreForEligibility(b.networkGeneration, b.eligibilityRevision, tag, &adapter.URLTestHistory{
+					stored := b.probeHistory.StoreForEligibility(b.networkGeneration, b.eligibilityRevision, tag, &adapter.URLTestHistory{
 						Time:  time.Now(),
 						Delay: testResult.delay,
 					})

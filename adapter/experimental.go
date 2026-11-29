@@ -178,6 +178,13 @@ type OutboundGroup interface {
 	AttachConnection(closer io.Closer) (detach func())
 }
 
+// ContextualOutboundGroup resolves each connection itself. Selected is a
+// representative choice for status and probing, independent of flow metadata.
+type ContextualOutboundGroup interface {
+	OutboundGroup
+	UsesDialContextSelection()
+}
+
 type URLTestGroup interface {
 	OutboundGroup
 	URLTest(ctx context.Context) (map[string]uint16, error)
