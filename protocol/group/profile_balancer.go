@@ -6,8 +6,11 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/url"
+	"regexp"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,15 +40,16 @@ var (
 type ProfileBalancer struct {
 	outbound.Adapter
 	contextualGroup
-	ctx       context.Context
-	manager   adapter.OutboundManager
-	logger    log.ContextLogger
-	history   *urltest.HistoryStorage
-	probe     *profileProbeHistory
-	options   option.ProfileBalancerOutboundOptions
-	primary   []adapter.Outbound
-	fallback  adapter.Outbound
-	scheduler *URLTestGroup
+	ctx         context.Context
+	manager     adapter.OutboundManager
+	logger      log.ContextLogger
+	history     *urltest.HistoryStorage
+	probe       *profileProbeHistory
+	options     option.ProfileBalancerOutboundOptions
+	costFactors map[string]float64
+	primary     []adapter.Outbound
+	fallback    adapter.Outbound
+	scheduler   *URLTestGroup
 
 	mu           sync.Mutex
 	next         uint64
@@ -157,8 +161,52 @@ func NewProfileBalancer(ctx context.Context, _ adapter.Router, logger log.Contex
 		history:      history,
 		probe:        &profileProbeHistory{published: history, items: make(map[string]profileProbeMeasurement)},
 		options:      options,
+		costFactors:  profileCostFactors(options),
 		observations: make(map[string]*profileObservations),
 	}, nil
+}
+
+var profileCostNumber = regexp.MustCompile(`\d+(\.\d+)?`)
+
+// Xray evaluates costs against the provider tags, before Etonify renames them.
+// Resolve the first matching cost once, before serving any connections.
+func profileCostFactors(options option.ProfileBalancerOutboundOptions) map[string]float64 {
+	if len(options.Costs) == 0 {
+		return nil
+	}
+	patterns := make([]*regexp.Regexp, len(options.Costs))
+	for index, cost := range options.Costs {
+		if cost.Regexp {
+			patterns[index], _ = regexp.Compile(cost.Match)
+		}
+	}
+	factors := make(map[string]float64, len(options.Outbounds))
+	for _, tag := range options.Outbounds {
+		source := options.SourceTags[tag]
+		if source == "" {
+			source = tag
+		}
+		factor := 1.0
+		for index, cost := range options.Costs {
+			matched := ""
+			if pattern := patterns[index]; pattern != nil {
+				matched = pattern.FindString(source)
+			} else if !cost.Regexp && strings.Contains(source, cost.Match) {
+				matched = cost.Match
+			}
+			if matched == "" {
+				continue
+			}
+			if cost.Value > 0 {
+				factor = math.Sqrt(float64(cost.Value))
+			} else if weight, err := strconv.ParseFloat(profileCostNumber.FindString(matched), 64); err == nil {
+				factor = math.Sqrt(weight)
+			}
+			break
+		}
+		factors[tag] = factor
+	}
+	return factors
 }
 
 func (b *ProfileBalancer) Start(stage adapter.StartStage, _ *adapter.Scope) error {
@@ -181,7 +229,7 @@ func (b *ProfileBalancer) Start(stage adapter.StartStage, _ *adapter.Scope) erro
 	}
 	interval := time.Duration(b.options.Interval)
 	scheduler, err := NewURLTestGroup(b.ctx, b.manager, b.logger, b.primary, b.options.URL, interval, 0,
-		max(C.DefaultURLTestIdleTimeout, interval), false)
+		max(2*C.DefaultURLTestInterval, interval), false)
 	if err != nil {
 		return err
 	}
@@ -273,8 +321,9 @@ func (b *ProfileBalancer) pick(network string, advance bool) adapter.Outbound {
 	strategy := b.options.Strategy
 	hasAllowedPrimary := false
 	var pool []adapter.Outbound
-	var unseen []adapter.Outbound
+	var firstUnseen adapter.Outbound
 	var observed []profileCandidate
+	var fastest profileCandidate
 	for _, candidate := range b.primary {
 		if b.history.IsExcluded(candidate.Tag()) {
 			continue
@@ -288,8 +337,8 @@ func (b *ProfileBalancer) pick(network string, advance bool) adapter.Outbound {
 		case "":
 			if strategy == "random" || strategy == "roundrobin" {
 				pool = append(pool, candidate)
-			} else {
-				unseen = append(unseen, candidate)
+			} else if firstUnseen == nil {
+				firstUnseen = candidate
 			}
 		case adapter.URLTestStatusUnavailable:
 			if strategy == "leastload" {
@@ -301,12 +350,21 @@ func (b *ProfileBalancer) pick(network string, advance bool) adapter.Outbound {
 				continue
 			}
 			result := profileCandidate{outbound: candidate, delay: float64(history.Delay)}
+			if strategy == "leastping" {
+				if fastest.outbound == nil || compareProfileDelay(result, fastest) < 0 {
+					fastest = result
+				}
+				continue
+			}
 			if strategy == "leastload" {
 				var failureRate float64
 				result.delay, result.jitter, failureRate = b.observe(candidate.Tag(), history)
 				if b.options.MaxRTT > 0 && time.Duration(history.Delay)*time.Millisecond >= time.Duration(b.options.MaxRTT) ||
 					b.options.Tolerance > 0 && failureRate > b.options.Tolerance {
 					continue
+				}
+				if factor, loaded := b.costFactors[candidate.Tag()]; loaded {
+					result.jitter *= factor
 				}
 			}
 			observed = append(observed, result)
@@ -334,18 +392,20 @@ func (b *ProfileBalancer) pick(network string, advance bool) adapter.Outbound {
 			return *dialed
 		}
 	case "leastping":
-		if len(observed) > 0 {
-			return slices.MinFunc(observed, compareProfileDelay).outbound
+		if fastest.outbound != nil {
+			return fastest.outbound
 		}
 	case "leastload":
 		if selected := b.pickLeastLoad(observed, advance); selected != nil {
 			return selected
 		}
 	}
-	if len(unseen) != 0 {
-		return unseen[0]
+	hasFallback := hasAllowedPrimary && b.eligible(b.fallback, network)
+	// Xray falls back until the observatory has a qualified weighted candidate.
+	if firstUnseen != nil && (!hasFallback || len(b.costFactors) == 0) {
+		return firstUnseen
 	}
-	if hasAllowedPrimary && b.eligible(b.fallback, network) {
+	if hasFallback {
 		return b.fallback
 	}
 	return nil

@@ -311,18 +311,19 @@ func (g *URLTestGroup) Touch() {
 	if !g.started {
 		return
 	}
+	now := time.Now()
+	needsProbe := now.Sub(g.lastActive.Load()) > g.interval
+	g.lastActive.Store(now)
 	if !g.autonomous && g.history.ExternallyManaged() {
-		g.lastActive.Store(time.Now())
 		return
 	}
 	if g.ticker != nil {
-		g.lastActive.Store(time.Now())
 		return
 	}
 	ticker := time.NewTicker(g.interval)
 	g.ticker = ticker
 	g.pauseCallback = pause.RegisterTicker(g.pause, ticker, g.interval, nil)
-	go g.loopCheck(ticker, g.close)
+	go g.loopCheck(ticker, g.close, needsProbe)
 }
 
 func (g *URLTestGroup) Close() error {
@@ -410,9 +411,8 @@ func (g *URLTestGroup) selectByHistory(
 	return minOutbound
 }
 
-func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{}) {
-	if time.Since(g.lastActive.Load()) > g.interval {
-		g.lastActive.Store(time.Now())
+func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{}, needsProbe bool) {
+	if needsProbe {
 		g.CheckOutbounds(g.ctx, false)
 	}
 	for {
@@ -425,14 +425,19 @@ func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{})
 		}
 		if time.Since(g.lastActive.Load()) > g.idleTimeout {
 			g.access.Lock()
-			if g.ticker == ticker {
+			if g.ticker != ticker {
+				g.access.Unlock()
+				return
+			}
+			if time.Since(g.lastActive.Load()) > g.idleTimeout {
 				g.ticker.Stop()
 				g.ticker = nil
 				g.pause.UnregisterCallback(g.pauseCallback)
 				g.pauseCallback = nil
+				g.access.Unlock()
+				return
 			}
 			g.access.Unlock()
-			return
 		}
 		g.CheckOutbounds(g.ctx, false)
 	}

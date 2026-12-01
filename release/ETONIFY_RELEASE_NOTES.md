@@ -1,5 +1,10 @@
 ## Etonify Core 1.15 alpha test base
 
+### 1.15.0-alpha.10-etonify.12
+
+- Apply Xray provider costs when ranking candidates in a leastLoad balancer.
+- Sample status less often while the Android data plane is idle and restore the active cadence when traffic resumes.
+
 ### 1.15.0-alpha.10-etonify.11
 
 - Add provider profiles that route individual flows to their configured outbound or balancer.

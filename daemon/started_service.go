@@ -38,6 +38,11 @@ const APIVersion = 4
 const (
 	urlTestPushMinInterval = 250 * time.Millisecond
 	notificationQueueSize  = 16
+	// Android opts in through the existing interval field. Older cores treat
+	// this value as the default one-second interval.
+	adaptiveStatusInterval = -1
+	idleStatusInterval     = 5 * time.Second
+	idleStatusSamples      = 3
 )
 
 var _ StartedServiceServer = (*StartedService)(nil)
@@ -479,13 +484,17 @@ func (s *StartedService) ClearLogs(ctx context.Context, empty *emptypb.Empty) (*
 }
 
 func (s *StartedService) SubscribeStatus(request *SubscribeStatusRequest, server grpc.ServerStreamingServer[Status]) error {
+	adaptive := request.Interval == adaptiveStatusInterval
 	interval := time.Duration(request.Interval)
 	if interval <= 0 {
 		interval = time.Second // Default to 1 second
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	status := s.readStatus()
+	status := s.readStatus(nil)
+	sampledAt := time.Now()
+	diagnosticsAt := sampledAt
+	idleSamples := 0
 	uploadTotal := status.UplinkTotal
 	downloadTotal := status.DownlinkTotal
 	for {
@@ -500,20 +509,71 @@ func (s *StartedService) SubscribeStatus(request *SubscribeStatusRequest, server
 			return server.Context().Err()
 		case <-ticker.C:
 		}
-		status = s.readStatus()
+		var cachedDiagnostics *Status
+		if adaptive && time.Since(diagnosticsAt) < idleStatusInterval {
+			cachedDiagnostics = status
+		}
+		wasTrafficAvailable := status.TrafficAvailable
+		status = s.readStatus(cachedDiagnostics)
 		upload := status.UplinkTotal - uploadTotal
 		download := status.DownlinkTotal - downloadTotal
 		uploadTotal = status.UplinkTotal
 		downloadTotal = status.DownlinkTotal
+		if adaptive {
+			now := time.Now()
+			elapsed := now.Sub(sampledAt)
+			sampledAt = now
+			if cachedDiagnostics == nil {
+				diagnosticsAt = now
+			}
+			reset := upload < 0 || download < 0 || status.TrafficAvailable != wasTrafficAvailable
+			nextInterval := statusSampleInterval(&idleSamples, reset || upload != 0 || download != 0)
+			if nextInterval != interval {
+				interval = nextInterval
+				ticker.Reset(interval)
+			}
+			if reset {
+				upload, download = 0, 0
+			} else {
+				upload = statusBytesPerSecond(upload, elapsed)
+				download = statusBytesPerSecond(download, elapsed)
+			}
+		}
 		status.Uplink = upload
 		status.Downlink = download
 	}
 }
 
-func (s *StartedService) readStatus() *Status {
+func statusSampleInterval(idleSamples *int, busy bool) time.Duration {
+	if busy {
+		*idleSamples = 0
+		return time.Second
+	}
+	if *idleSamples < idleStatusSamples {
+		*idleSamples++
+	}
+	if *idleSamples == idleStatusSamples {
+		return idleStatusInterval
+	}
+	return time.Second
+}
+
+func statusBytesPerSecond(delta int64, elapsed time.Duration) int64 {
+	if delta <= 0 || elapsed <= 0 {
+		return 0
+	}
+	return int64(float64(delta) / elapsed.Seconds())
+}
+
+func (s *StartedService) readStatus(cachedDiagnostics *Status) *Status {
 	var status Status
-	status.Memory = memory.Total()
-	status.Goroutines = int32(runtime.NumGoroutine())
+	if cachedDiagnostics == nil {
+		status.Memory = memory.Total()
+		status.Goroutines = int32(runtime.NumGoroutine())
+	} else {
+		status.Memory = cachedDiagnostics.Memory
+		status.Goroutines = cachedDiagnostics.Goroutines
+	}
 	s.serviceAccess.RLock()
 	nowService := s.instance
 	s.serviceAccess.RUnlock()
