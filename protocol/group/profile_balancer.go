@@ -35,6 +35,7 @@ var (
 	_ adapter.InterfaceUpdateListener   = (*ProfileBalancer)(nil)
 	_ adapter.Referrer                  = (*ProfileBalancer)(nil)
 	_ adapter.URLTestSelectionRefresher = (*ProfileBalancer)(nil)
+	_ adapter.URLTestProfileObserver    = (*ProfileBalancer)(nil)
 )
 
 type ProfileBalancer struct {
@@ -94,13 +95,18 @@ func (p *profileProbeHistory) StoreForEligibility(generation, revision uint64, t
 	if !p.published.StoreForEligibility(generation, revision, tag, history) {
 		return false
 	}
+	p.storeMeasurement(generation, tag, history)
+	return true
+}
+
+func (p *profileProbeHistory) storeMeasurement(generation uint64, tag string, history *adapter.URLTestHistory) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if item := p.items[tag]; item.generation > generation {
-		return false
+	if item := p.items[tag]; item.generation > generation ||
+		(item.generation == generation && item.result.Time.After(history.Time)) {
+		return
 	}
 	p.items[tag] = profileProbeMeasurement{generation: generation, result: *history}
-	return true
 }
 
 func NewProfileBalancer(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options option.ProfileBalancerOutboundOptions) (adapter.Outbound, error) {
@@ -255,6 +261,21 @@ func (b *ProfileBalancer) References() []string { return b.Dependencies() }
 
 func (b *ProfileBalancer) Selected(network string) adapter.Outbound {
 	return b.pick(network, false)
+}
+
+func (b *ProfileBalancer) URLTestProfileProbe() (tags []string, link string, timeout time.Duration) {
+	timeout = time.Duration(b.options.Timeout)
+	if timeout == 0 {
+		timeout = C.TCPTimeout
+	}
+	return b.options.Outbounds, b.options.URL, timeout
+}
+
+func (b *ProfileBalancer) RecordURLTestProfileProbe(generation, revision uint64, tag string, history *adapter.URLTestHistory) {
+	currentRevision, _ := b.history.Eligibility()
+	if currentRevision == revision && b.history.Generation() == generation && !b.history.IsExcluded(tag) {
+		b.probe.storeMeasurement(generation, tag, history)
+	}
 }
 
 func (b *ProfileBalancer) RefreshURLTestSelection() {

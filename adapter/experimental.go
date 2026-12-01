@@ -196,3 +196,10 @@ type URLTestGroup interface {
 type URLTestSelectionRefresher interface {
 	RefreshURLTestSelection()
 }
+
+// URLTestProfileObserver accepts manual measurements taken with the same
+// probe settings as the provider's own scheduler.
+type URLTestProfileObserver interface {
+	URLTestProfileProbe() (tags []string, link string, timeout time.Duration)
+	RecordURLTestProfileProbe(generation, revision uint64, tag string, history *URLTestHistory)
+}

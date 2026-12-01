@@ -14,8 +14,13 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/probe"
 	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/group"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 	"github.com/stretchr/testify/require"
 )
 
@@ -373,12 +378,81 @@ func TestURLTestSessionRefreshesSelectionBeforeQueueDrains(t *testing.T) {
 	}
 }
 
+func TestManualURLTestUpdatesActiveProfileSelection(t *testing.T) {
+	for _, mode := range []string{urlTestModeManual, urlTestModeBackground, urlTestModeTargeted} {
+		t.Run(mode, func(t *testing.T) {
+			const providerURL = "https://provider.example/check"
+			const diagnosticURL = "https://diagnostic.example/check"
+			base, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			history := urltest.NewHistoryStorage()
+			manager := selectionTestManager{outbounds: map[string]adapter.Outbound{
+				"slow": mockLeafOutbound{tag: "slow"},
+				"fast": mockLeafOutbound{tag: "fast"},
+			}}
+			ctx := service.ContextWith[adapter.OutboundManager](pause.WithDefaultManager(base), manager)
+			ctx = service.ContextWithPtr(ctx, history)
+			balancer, err := group.NewProfileBalancer(ctx, nil, log.NewNOPFactory().Logger(), "active", option.ProfileBalancerOutboundOptions{
+				Outbounds: []string{"slow", "fast"}, Strategy: "leastping", URL: providerURL,
+			})
+			require.NoError(t, err)
+			profile := balancer.(*group.ProfileBalancer)
+			require.NoError(t, profile.Start(adapter.StartStateStart, nil))
+			t.Cleanup(func() { require.NoError(t, profile.Close()) })
+			manager.outbounds[balancer.Tag()] = balancer
+			provider, err := group.NewProfile(ctx, nil, log.NewNOPFactory().Logger(), "provider", option.ProfileOutboundOptions{
+				Default: balancer.Tag(),
+			})
+			require.NoError(t, err)
+			require.NoError(t, provider.(adapter.Lifecycle).Start(adapter.StartStateStart, nil))
+			manager.outbounds[provider.Tag()] = provider
+			manager.outbounds["select"] = selectionTestGroup{
+				tag: "select", children: []string{provider.Tag()},
+				selected: map[string]adapter.Outbound{N.NetworkTCP: provider},
+			}
+			revision, _ := history.Eligibility()
+			profile.RecordURLTestProfileProbe(history.Generation(), revision, "slow", &adapter.URLTestHistory{Delay: 20})
+			profile.RecordURLTestProfileProbe(history.Generation(), revision, "fast", &adapter.URLTestHistory{Delay: 150})
+			require.Equal(t, "slow", profile.Selected(N.NetworkTCP).Tag())
+
+			targets, err := collectConcreteURLTestTargets(manager, []string{"select"})
+			require.NoError(t, err)
+			session := &urlTestSession{
+				instance: &Instance{ctx: ctx, outboundManager: manager, urlTestHistoryStorage: history},
+				cancel:   cancel, queue: newURLTestQueue(targets), networkGeneration: history.Generation(),
+				ctx: ctx, groupTag: "select", full: mode != urlTestModeTargeted, total: len(targets),
+			}
+			started := &StartedService{urlTestSessions: map[string]*urlTestSession{"select": session}}
+			var links []string
+			started.runURLTestSessionWithProbe(ctx, "select", "select", session, targets,
+				urlTestSessionOptions{link: diagnosticURL, timeout: time.Second, concurrency: 1, mode: mode},
+				func(_ context.Context, link string, outbound adapter.Outbound) (uint16, error) {
+					links = append(links, link)
+					if outbound.Tag() == "fast" {
+						return 59, nil
+					}
+					return 294, nil
+				},
+			)
+			require.Equal(t, uint16(59), history.LoadCurrentURLTestHistory("fast").Delay)
+			if mode == urlTestModeManual {
+				require.Equal(t, []string{providerURL, providerURL}, links)
+				require.Equal(t, "fast", profile.Selected(N.NetworkTCP).Tag())
+			} else {
+				require.Equal(t, []string{diagnosticURL, diagnosticURL}, links)
+				require.Equal(t, "slow", profile.Selected(N.NetworkTCP).Tag())
+			}
+		})
+	}
+}
+
 type mockLeafOutbound struct {
 	adapter.Outbound
 	tag string
 }
 
-func (m mockLeafOutbound) Tag() string { return m.tag }
+func (m mockLeafOutbound) Tag() string       { return m.tag }
+func (m mockLeafOutbound) Network() []string { return []string{N.NetworkTCP} }
 
 func (m mockLeafOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	return nil, errors.New("mock dial error")

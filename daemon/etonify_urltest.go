@@ -75,6 +75,7 @@ type urlTestTarget struct {
 }
 
 type urlTestProbe func(context.Context, string, adapter.Outbound) (uint16, error)
+type urlTestTargetProbe func(context.Context, urlTestTarget) (uint16, error)
 type urlTestResultHandler func(urlTestTarget, uint16, error)
 
 func (s *StartedService) startURLTest(request *URLTestRequest) (*emptypb.Empty, error) {
@@ -476,6 +477,61 @@ func (s *StartedService) runURLTestSession(ctx context.Context, sessionKey strin
 		})
 }
 
+type urlTestProfileProbe struct {
+	link      string
+	timeout   time.Duration
+	observers []adapter.URLTestProfileObserver
+}
+
+func activeURLTestProfileProbes(manager adapter.OutboundManager, rootTag string) map[string][]urlTestProfileProbe {
+	probes := make(map[string][]urlTestProfileProbe)
+	seen := make(map[string]bool)
+	var visit func(adapter.Outbound)
+	visit = func(outbound adapter.Outbound) {
+		if outbound == nil || seen[outbound.Tag()] {
+			return
+		}
+		seen[outbound.Tag()] = true
+		if observer, ok := outbound.(adapter.URLTestProfileObserver); ok {
+			tags, link, timeout := observer.URLTestProfileProbe()
+			leaves, err := collectConcreteURLTestTargets(manager, tags)
+			if err != nil {
+				return
+			}
+			for _, leaf := range leaves {
+				checks := probes[leaf.tag]
+				shared := false
+				for i := range checks {
+					if checks[i].link == link && checks[i].timeout == timeout {
+						checks[i].observers = append(checks[i].observers, observer)
+						shared = true
+						break
+					}
+				}
+				if !shared {
+					probes[leaf.tag] = append(checks, urlTestProfileProbe{
+						link: link, timeout: timeout, observers: []adapter.URLTestProfileObserver{observer},
+					})
+				}
+			}
+			return
+		}
+		if profile, ok := outbound.(adapter.ContextualOutboundGroup); ok {
+			// Different rules inside a profile may use different balancers.
+			for _, tag := range profile.All() {
+				child, _ := manager.Outbound(tag)
+				visit(child)
+			}
+		} else if group, ok := outbound.(adapter.OutboundGroup); ok {
+			visit(group.Selected(N.NetworkTCP))
+			visit(group.Selected(N.NetworkUDP))
+		}
+	}
+	root, _ := manager.Outbound(rootTag)
+	visit(root)
+	return probes
+}
+
 func (s *StartedService) runURLTestSessionWithProbe(ctx context.Context, sessionKey string, groupTag string, session *urlTestSession, targets []urlTestTarget, options urlTestSessionOptions, runProbe urlTestProbe) {
 	revision, eligibilityContext := session.instance.urlTestHistoryStorage.Eligibility()
 	ctx, cancelEligibility := context.WithCancel(ctx)
@@ -492,14 +548,40 @@ func (s *StartedService) runURLTestSessionWithProbe(ctx context.Context, session
 		}
 	})
 
-	probe := func(probeContext context.Context, link string, outbound adapter.Outbound) (uint16, error) {
-		if ctx.Err() != nil || session.instance.urlTestHistoryStorage.IsExcluded(outbound.Tag()) || session.networkGeneration != session.instance.urlTestHistoryStorage.Generation() {
+	var profileProbes map[string][]urlTestProfileProbe
+	if session.full && options.mode == urlTestModeManual {
+		profileProbes = activeURLTestProfileProbes(session.instance.outboundManager, groupTag)
+	}
+	probe := func(probeContext context.Context, target urlTestTarget) (uint16, error) {
+		if ctx.Err() != nil || session.instance.urlTestHistoryStorage.IsExcluded(target.tag) || session.networkGeneration != session.instance.urlTestHistoryStorage.Generation() {
 			session.requestCancel("network_changed")
 			return 0, context.Canceled
 		}
-		return runProbe(probeContext, link, outbound)
+		profileChecks := profileProbes[target.tag]
+		if len(profileChecks) == 0 {
+			return probeURLTestTarget(probeContext, target, options.link, options.timeout, runProbe)
+		}
+		var delay uint16
+		var err error
+		for i, check := range profileChecks {
+			if probeContext.Err() != nil || session.isSuppressed(target.tag) {
+				break
+			}
+			measurement, probeErr := probeURLTestTarget(probeContext, target, check.link, check.timeout, runProbe)
+			if i == 0 {
+				delay, err = measurement, probeErr
+			}
+			if probeContext.Err() != nil || session.isSuppressed(target.tag) || !s.isCurrentURLTestSession(sessionKey, session) {
+				break
+			}
+			result := urlTestProbeHistory(measurement, probeErr)
+			for _, observer := range check.observers {
+				observer.RecordURLTestProfileProbe(session.networkGeneration, revision, target.tag, result)
+			}
+		}
+		return delay, err
 	}
-	runURLTestQueue(ctx, session.queue, len(targets), options, probe, func(target urlTestTarget, delay uint16, err error) {
+	runURLTestQueue(ctx, session.queue, len(targets), options.concurrency, probe, func(target urlTestTarget, delay uint16, err error) {
 		if !s.isCurrentURLTestSession(sessionKey, session) {
 			return
 		}
@@ -513,39 +595,27 @@ func (s *StartedService) runURLTestSessionWithProbe(ctx context.Context, session
 		if session.isSuppressed(target.tag) {
 			return
 		}
-		now := time.Now()
-		if err != nil {
-			errorCode, errorMessage := classifyURLTestError(err)
-			history := &adapter.URLTestHistory{
-				Time:      now,
-				Status:    adapter.URLTestStatusUnavailable,
-				Error:     errorMessage,
-				ErrorCode: errorCode,
-			}
-			if session.instance.urlTestHistoryStorage.StoreForEligibility(session.networkGeneration, revision, target.tag, history) {
-				s.emitURLTestResult(session, target.tag, history)
-				session.recordResult(false)
-				s.emitURLTestSession(session, "running", "")
-				selectionUpdater.onResult()
-			}
-			return
-		}
-		if delay == 0 {
-			delay = 1
-		}
-		history := &adapter.URLTestHistory{
-			Time:   now,
-			Delay:  delay,
-			Status: adapter.URLTestStatusAvailable,
-		}
+		history := urlTestProbeHistory(delay, err)
 		if session.instance.urlTestHistoryStorage.StoreForEligibility(session.networkGeneration, revision, target.tag, history) {
 			s.emitURLTestResult(session, target.tag, history)
-			session.recordResult(true)
+			session.recordResult(err == nil)
 			s.emitURLTestSession(session, "running", "")
 			selectionUpdater.onResult()
 		}
 	})
 	selectionUpdater.finish()
+}
+
+func urlTestProbeHistory(delay uint16, err error) *adapter.URLTestHistory {
+	history := &adapter.URLTestHistory{Time: time.Now()}
+	if err != nil {
+		history.Status = adapter.URLTestStatusUnavailable
+		history.ErrorCode, history.Error = classifyURLTestError(err)
+	} else {
+		history.Status = adapter.URLTestStatusAvailable
+		history.Delay = max(1, delay)
+	}
+	return history
 }
 
 func (s *StartedService) emitURLTestResult(session *urlTestSession, tag string, history *adapter.URLTestHistory) {
@@ -692,20 +762,29 @@ func refreshURLTestGroupSelections(outboundManager adapter.OutboundManager, root
 }
 
 func runURLTestTargets(ctx context.Context, targets []urlTestTarget, options urlTestSessionOptions, probe urlTestProbe, handleResult urlTestResultHandler) {
-	runURLTestQueue(ctx, newURLTestQueue(targets), len(targets), options, probe, handleResult)
+	if probe == nil {
+		return
+	}
+	runURLTestQueue(ctx, newURLTestQueue(targets), len(targets), options.concurrency, func(ctx context.Context, target urlTestTarget) (uint16, error) {
+		return probeURLTestTarget(ctx, target, options.link, options.timeout, probe)
+	}, handleResult)
 }
 
-func runURLTestQueue(ctx context.Context, queue *urlTestQueue, count int, options urlTestSessionOptions, probe urlTestProbe, handleResult urlTestResultHandler) {
+func probeURLTestTarget(ctx context.Context, target urlTestTarget, link string, timeout time.Duration, probe urlTestProbe) (uint16, error) {
+	probeContext, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	delay, err := probe(probeContext, link, target.outbound)
+	if err == nil {
+		err = probeContext.Err()
+	}
+	return delay, err
+}
+
+func runURLTestQueue(ctx context.Context, queue *urlTestQueue, count, concurrency int, probe urlTestTargetProbe, handleResult urlTestResultHandler) {
 	if count == 0 || probe == nil || handleResult == nil {
 		return
 	}
-	workerCount := options.concurrency
-	if workerCount <= 0 {
-		workerCount = 1
-	}
-	if workerCount > count {
-		workerCount = count
-	}
+	workerCount := min(count, max(1, concurrency))
 
 	var workers sync.WaitGroup
 	workers.Add(workerCount)
@@ -721,13 +800,7 @@ func runURLTestQueue(ctx context.Context, queue *urlTestQueue, count int, option
 					if !loaded || ctx.Err() != nil {
 						return
 					}
-					probeContext, cancel := context.WithTimeout(ctx, options.timeout)
-					delay, err := probe(probeContext, options.link, target.outbound)
-					contextErr := probeContext.Err()
-					cancel()
-					if err == nil && contextErr != nil {
-						err = contextErr
-					}
+					delay, err := probe(ctx, target)
 					handleResult(target, delay, err)
 				}
 			}

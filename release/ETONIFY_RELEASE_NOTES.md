@@ -1,5 +1,9 @@
 ## Etonify Core 1.15 alpha test base
 
+### 1.15.0-alpha.10-etonify.13
+
+- Feed manual bulk latency checks into the active provider balancer using its configured probe settings.
+
 ### 1.15.0-alpha.10-etonify.12
 
 - Apply Xray provider costs when ranking candidates in a leastLoad balancer.
