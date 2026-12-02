@@ -18,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/common/tlsfragment"
 	"github.com/sagernet/sing-box/common/tlsspoof"
 	C "github.com/sagernet/sing-box/constant"
+	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -112,6 +113,10 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		remoteConn, err = this.DialContext(ctx, N.NetworkTCP, metadata.Destination)
 	}
 	if err != nil {
+		if R.IsRejected(err) {
+			N.CloseOnHandshakeFailure(conn, onClose, err)
+			return
+		}
 		if ctx.Err() == nil {
 			reportOutboundDialFailure(metadata.OutboundChain, N.NetworkTCP)
 		}
@@ -203,6 +208,10 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			remoteConn, err = this.DialContext(ctx, N.NetworkUDP, metadata.Destination)
 		}
 		if err != nil {
+			if R.IsRejected(err) {
+				N.CloseOnHandshakeFailure(conn, onClose, err)
+				return
+			}
 			if ctx.Err() == nil {
 				reportOutboundDialFailure(metadata.OutboundChain, N.NetworkUDP)
 			}
@@ -235,6 +244,10 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			remotePacketConn, err = this.ListenPacket(ctx, metadata.Destination)
 		}
 		if err != nil {
+			if R.IsRejected(err) {
+				N.CloseOnHandshakeFailure(conn, onClose, err)
+				return
+			}
 			if ctx.Err() == nil {
 				reportOutboundDialFailure(metadata.OutboundChain, N.NetworkUDP)
 			}
@@ -242,7 +255,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			if outbound, isOutbound := this.(adapter.Outbound); isOutbound {
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
-			err = E.Cause(err, "listen packet connection using ", dialerString)
+			err = E.Cause(err, "listen packet connection", dialerString)
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			m.logger.ErrorContext(ctx, err)
 			return

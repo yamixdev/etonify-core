@@ -16,6 +16,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
+	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/batch"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -200,8 +201,10 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 	if err == nil {
 		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 	}
-	s.logger.ErrorContext(ctx, err)
-	s.group.invalidateOutbound(outbound, N.NetworkName(network))
+	if !R.IsRejected(err) {
+		s.logger.ErrorContext(ctx, err)
+		s.group.invalidateOutbound(outbound, N.NetworkName(network))
+	}
 	return nil, err
 }
 
@@ -218,8 +221,10 @@ func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (ne
 	if err == nil {
 		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 	}
-	s.logger.ErrorContext(ctx, err)
-	s.group.invalidateOutbound(outbound, N.NetworkUDP)
+	if !R.IsRejected(err) {
+		s.logger.ErrorContext(ctx, err)
+		s.group.invalidateOutbound(outbound, N.NetworkUDP)
+	}
 	return nil, err
 }
 

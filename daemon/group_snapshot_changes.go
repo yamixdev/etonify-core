@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/protocol/group"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -14,9 +13,9 @@ type groupSnapshotState struct {
 	revision          uint64
 	selectionRevision uint64
 	groups            []adapter.OutboundGroup
+	metadata          []*Group
 	members           map[string]string
 	selected          map[string]string
-	expanded          map[string]bool
 	aliases           map[string]string
 }
 
@@ -32,15 +31,18 @@ func (state *groupSnapshotState) readChanges(service *StartedService) *Groups {
 			instance: instance, generation: generation, revision: revision,
 			selectionRevision: selectionRevision,
 			members:           make(map[string]string), selected: make(map[string]string),
-			expanded: make(map[string]bool), aliases: make(map[string]string),
+			aliases: make(map[string]string),
 		}
 		for _, entry := range full.Group {
 			outbound, _ := instance.outboundManager.Outbound(entry.Tag)
 			if outboundGroup, ok := outbound.(adapter.OutboundGroup); ok {
 				state.groups = append(state.groups, outboundGroup)
+				state.metadata = append(state.metadata, &Group{
+					Tag: entry.Tag, Type: entry.Type, Selectable: entry.Selectable,
+					Selected: entry.Selected, IsExpand: entry.IsExpand,
+				})
 			}
 			state.selected[entry.Tag] = entry.Selected
-			state.expanded[entry.Tag] = entry.IsExpand
 			for _, item := range entry.Items {
 				state.members[item.Tag] = item.Type
 			}
@@ -51,41 +53,43 @@ func (state *groupSnapshotState) readChanges(service *StartedService) *Groups {
 		return full
 	}
 
-	changes := &Groups{IncrementalStream: true, Incremental: true}
 	// A repeated explicit selection still needs a confirmation frame.
 	selectionChanged := selectionRevision != state.selectionRevision
 	state.selectionRevision = selectionRevision
-	for _, outboundGroup := range state.groups {
-		entry := &Group{Tag: outboundGroup.Tag(), Type: outboundGroup.Type()}
-		_, entry.Selectable = outboundGroup.(*group.Selector)
+	for index, outboundGroup := range state.groups {
+		entry := state.metadata[index]
+		var selectedTag string
 		if selected := outboundGroup.Selected(N.NetworkTCP); selected != nil {
-			entry.Selected = selected.Tag()
+			selectedTag = selected.Tag()
 		}
+		var expanded bool
 		if instance.cacheFile != nil {
-			entry.IsExpand, _ = instance.cacheFile.LoadGroupExpand(entry.Tag)
+			expanded, _ = instance.cacheFile.LoadGroupExpand(entry.Tag)
 		}
-		if entry.Selected != state.selected[entry.Tag] || entry.IsExpand != state.expanded[entry.Tag] {
+		if selectedTag != entry.Selected || expanded != entry.IsExpand {
 			selectionChanged = true
-			state.selected[entry.Tag] = entry.Selected
-			state.expanded[entry.Tag] = entry.IsExpand
+			state.selected[entry.Tag] = selectedTag
+			state.metadata[index] = &Group{
+				Tag: entry.Tag, Type: entry.Type, Selectable: entry.Selectable,
+				Selected: selectedTag, IsExpand: expanded,
+			}
 		}
-		changes.Group = append(changes.Group, entry)
 	}
-	if len(changes.Group) == 0 {
+	if len(state.metadata) == 0 {
 		return nil
 	}
 
 	// Latency is keyed by outbound, independently of membership. Keep complete
 	// selection metadata for consumers which missed intermediate selections.
 	var changed map[string]bool
-	items := &changes.Group[0].Items
+	var items []*GroupItem
 	state.revision = history.VisitHistoryChanges(generation, state.revision, func(tag string, measurement adapter.URLTestHistory) {
 		if kind, found := state.members[tag]; found {
 			if changed == nil {
 				changed = make(map[string]bool)
 			}
 			changed[tag] = true
-			*items = append(*items, groupSnapshotItem(tag, kind, &measurement))
+			items = append(items, groupSnapshotItem(tag, kind, &measurement))
 		}
 	})
 	for _, outboundGroup := range state.groups {
@@ -101,10 +105,10 @@ func (state *groupSnapshotState) readChanges(service *StartedService) *Groups {
 			continue
 		}
 		if result := history.LoadURLTestHistoryForGeneration(leaf, generation); result != nil {
-			*items = append(*items, groupSnapshotItem(tag, kind, result))
+			items = append(items, groupSnapshotItem(tag, kind, result))
 		}
 	}
-	if !selectionChanged && len(*items) == 0 {
+	if !selectionChanged && len(items) == 0 {
 		return nil
 	}
 	// A previously measured leaf can become active without a new URL test.
@@ -117,11 +121,21 @@ func (state *groupSnapshotState) readChanges(service *StartedService) *Groups {
 		leaf := state.selectedLeaf(root.Tag())
 		if kind, found := state.members[leaf]; found && !changed[leaf] {
 			if result := history.LoadURLTestHistoryForGeneration(leaf, generation); result != nil {
-				*items = append(*items, groupSnapshotItem(leaf, kind, result))
+				items = append(items, groupSnapshotItem(leaf, kind, result))
 			}
 		}
 	}
-	return changes
+	// Each sent frame owns its slice. Unchanged metadata objects are immutable
+	// and reused across frames, while the first entry carries this frame's items.
+	groups := append([]*Group(nil), state.metadata...)
+	if len(items) > 0 {
+		first := groups[0]
+		groups[0] = &Group{
+			Tag: first.Tag, Type: first.Type, Selectable: first.Selectable,
+			Selected: first.Selected, IsExpand: first.IsExpand, Items: items,
+		}
+	}
+	return &Groups{Group: groups, IncrementalStream: true, Incremental: true}
 }
 
 func (state *groupSnapshotState) selectedLeaf(tag string) string {

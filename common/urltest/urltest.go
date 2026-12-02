@@ -28,6 +28,8 @@ type HistoryStorage struct {
 	access               sync.RWMutex
 	generation           uint64
 	historyRevision      uint64
+	historyChanges       []string
+	historyChangeStart   uint64
 	delayHistory         map[string]networkHistoryEntry
 	updateHooks          []*observable.Subscriber[struct{}]
 	selectionUpdateHooks []*observable.Subscriber[struct{}]
@@ -39,6 +41,7 @@ type HistoryStorage struct {
 }
 
 const defaultProbeURL = "https://www.gstatic.com/generate_204"
+const historyChangeCapacity = 1024
 
 type networkHistoryEntry struct {
 	generation uint64
@@ -186,6 +189,7 @@ func (s *HistoryStorage) ResetNetwork() {
 	}
 	s.access.Lock()
 	s.generation++
+	s.historyChangeStart = s.historyRevision
 	hooks := append([]*observable.Subscriber[struct{}](nil), s.updateHooks...)
 	s.access.Unlock()
 	notifyUpdated(hooks)
@@ -217,6 +221,15 @@ func (s *HistoryStorage) storeLocked(tag string, measurement adapter.URLTestHist
 	s.delayHistory[tag] = networkHistoryEntry{
 		generation: s.generation, revision: s.historyRevision, history: measurement,
 	}
+	slot := (s.historyRevision - 1) % historyChangeCapacity
+	if slot == uint64(len(s.historyChanges)) {
+		s.historyChanges = append(s.historyChanges, tag)
+	} else {
+		s.historyChanges[slot] = tag
+	}
+	if s.historyRevision-s.historyChangeStart > historyChangeCapacity {
+		s.historyChangeStart = s.historyRevision - historyChangeCapacity
+	}
 }
 
 func (s *HistoryStorage) HistoryVersion() (generation, revision uint64) {
@@ -230,7 +243,11 @@ func (s *HistoryStorage) HistoryVersion() (generation, revision uint64) {
 func (s *HistoryStorage) VisitHistoryChanges(generation, revision uint64, visit func(string, adapter.URLTestHistory)) uint64 {
 	s.access.RLock()
 	defer s.access.RUnlock()
-	if s.generation == generation && revision != s.historyRevision {
+	if s.generation != generation || revision >= s.historyRevision {
+		return revision
+	}
+	if revision < s.historyChangeStart {
+		// A slow consumer may have missed more updates than the journal holds.
 		for tag, entry := range s.delayHistory {
 			if entry.generation == generation && entry.revision > revision {
 				visit(tag, entry.history)
@@ -238,7 +255,13 @@ func (s *HistoryStorage) VisitHistoryChanges(generation, revision uint64, visit 
 		}
 		return s.historyRevision
 	}
-	return revision
+	for change := revision + 1; change <= s.historyRevision; change++ {
+		tag := s.historyChanges[(change-1)%historyChangeCapacity]
+		if entry, found := s.delayHistory[tag]; found && entry.revision == change {
+			visit(tag, entry.history)
+		}
+	}
+	return s.historyRevision
 }
 
 func notifyUpdated(updateHooks []*observable.Subscriber[struct{}]) {

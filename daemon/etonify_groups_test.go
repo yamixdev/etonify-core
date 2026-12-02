@@ -152,12 +152,15 @@ func TestIncrementalGroupSnapshotResendsSelectionWithoutUnchangedMemberships(t *
 	require.Equal(t, "provider", change.Group[0].Items[0].Tag)
 	require.Equal(t, "backup", change.Group[0].Items[1].Tag)
 	require.Empty(t, change.Group[1].Items)
+	firstChange := change
 
 	s.groupSelectionRevision.Add(1)
 	change = state.readChanges(s)
 	require.True(t, change.Incremental)
 	require.Equal(t, "provider", change.Group[0].Selected)
 	require.Equal(t, "backup", change.Group[0].Items[0].Tag)
+	require.Same(t, firstChange.Group[1], change.Group[1])
+	require.Len(t, firstChange.Group[0].Items, 2)
 
 	history.StoreURLTestHistory("active", &adapter.URLTestHistory{Time: time.Now(), Delay: 58})
 	change = state.readChanges(s)
@@ -170,4 +173,5 @@ func TestIncrementalGroupSnapshotResendsSelectionWithoutUnchangedMemberships(t *
 	require.False(t, full.Incremental)
 	require.Zero(t, full.Group[1].Items[0].UrlTestDelay)
 	require.Zero(t, full.Group[1].Items[1].UrlTestDelay)
+	require.Equal(t, "backup", firstChange.Group[1].Selected)
 }
