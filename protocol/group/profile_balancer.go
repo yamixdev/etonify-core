@@ -51,6 +51,7 @@ type ProfileBalancer struct {
 	primary     []adapter.Outbound
 	fallback    adapter.Outbound
 	scheduler   *URLTestGroup
+	selectors   []*Selector
 
 	mu           sync.Mutex
 	next         uint64
@@ -60,18 +61,24 @@ type ProfileBalancer struct {
 	dialedUDP    adapter.Outbound
 	lastTCP      adapter.Outbound
 	lastUDP      adapter.Outbound
+	selectionTCP profileSelection
+	selectionUDP profileSelection
 }
 
 type profileObservations struct {
-	time   time.Time
-	delays []uint16
-	next   int
+	time        time.Time
+	delays      []uint16
+	next        int
+	delay       float64
+	jitter      float64
+	failureRate float64
 }
 
 type profileProbeHistory struct {
 	published *urltest.HistoryStorage
 	mu        sync.RWMutex
 	items     map[string]profileProbeMeasurement
+	revision  uint64
 }
 
 type profileProbeMeasurement struct {
@@ -95,18 +102,26 @@ func (p *profileProbeHistory) StoreForEligibility(generation, revision uint64, t
 	if !p.published.StoreForEligibility(generation, revision, tag, history) {
 		return false
 	}
-	p.storeMeasurement(generation, tag, history)
+	p.storeMeasurement(generation, revision, tag, history)
 	return true
 }
 
-func (p *profileProbeHistory) storeMeasurement(generation uint64, tag string, history *adapter.URLTestHistory) {
+func (p *profileProbeHistory) storeMeasurement(generation, revision uint64, tag string, history *adapter.URLTestHistory) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if item := p.items[tag]; item.generation > generation ||
-		(item.generation == generation && item.result.Time.After(history.Time)) {
+	eligibility := p.published.SelectionEligibility()
+	if history == nil || generation != eligibility.Generation || revision != eligibility.Revision || eligibility.IsExcluded(tag) {
+		return
+	}
+	item, exists := p.items[tag]
+	if exists && item.generation == generation && item.result.Time.After(history.Time) {
 		return
 	}
 	p.items[tag] = profileProbeMeasurement{generation: generation, result: *history}
+	if !exists || item.generation != generation || !item.result.Time.Equal(history.Time) ||
+		item.result.Delay != history.Delay || adapter.URLTestHistoryStatus(&item.result) != adapter.URLTestHistoryStatus(history) {
+		p.revision++
+	}
 }
 
 func NewProfileBalancer(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options option.ProfileBalancerOutboundOptions) (adapter.Outbound, error) {
@@ -225,6 +240,9 @@ func (b *ProfileBalancer) Start(stage adapter.StartStage, _ *adapter.Scope) erro
 			return E.New("profile balancer outbound not found: ", tag)
 		}
 		b.primary = append(b.primary, node)
+		if selector, ok := node.(*Selector); ok {
+			b.selectors = append(b.selectors, selector)
+		}
 	}
 	if b.options.Fallback != "" {
 		node, found := b.manager.Outbound(b.options.Fallback)
@@ -232,6 +250,9 @@ func (b *ProfileBalancer) Start(stage adapter.StartStage, _ *adapter.Scope) erro
 			return E.New("profile balancer fallback not found: ", b.options.Fallback)
 		}
 		b.fallback = node
+		if selector, ok := node.(*Selector); ok {
+			b.selectors = append(b.selectors, selector)
+		}
 	}
 	interval := time.Duration(b.options.Interval)
 	scheduler, err := NewURLTestGroup(b.ctx, b.manager, b.logger, b.primary, b.options.URL, interval, 0,
@@ -246,6 +267,7 @@ func (b *ProfileBalancer) Start(stage adapter.StartStage, _ *adapter.Scope) erro
 	scheduler.probeTimeout = time.Duration(b.options.Timeout)
 	scheduler.probeHistory = b.probe
 	b.scheduler = scheduler
+	b.selectionTCP, b.selectionUDP = profileSelection{}, profileSelection{}
 	return nil
 }
 
@@ -272,10 +294,7 @@ func (b *ProfileBalancer) URLTestProfileProbe() (tags []string, link string, tim
 }
 
 func (b *ProfileBalancer) RecordURLTestProfileProbe(generation, revision uint64, tag string, history *adapter.URLTestHistory) {
-	currentRevision, _ := b.history.Eligibility()
-	if currentRevision == revision && b.history.Generation() == generation && !b.history.IsExcluded(tag) {
-		b.probe.storeMeasurement(generation, tag, history)
-	}
+	b.probe.storeMeasurement(generation, revision, tag, history)
 }
 
 func (b *ProfileBalancer) RefreshURLTestSelection() {
@@ -330,110 +349,177 @@ type profileCandidate struct {
 	jitter   float64
 }
 
+type profileSelectionKey struct {
+	generation  uint64
+	eligibility uint64
+	probes      uint64
+}
+
+type profileSelection struct {
+	valid           bool
+	key             profileSelectionKey
+	selectorSupport map[*Selector]bool
+	pool            []adapter.Outbound
+	fixed           adapter.Outbound
+}
+
+func (s *profileSelection) matches(key profileSelectionKey, network string) bool {
+	if !s.valid || s.key != key {
+		return false
+	}
+	for selector, supported := range s.selectorSupport {
+		if slices.Contains(selector.Network(), network) != supported {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *profileSelection) supports(node adapter.Outbound, network string) bool {
+	if selector, ok := node.(*Selector); ok {
+		return s.selectorSupport[selector]
+	}
+	return slices.Contains(node.Network(), network)
+}
+
 func (b *ProfileBalancer) pick(network string, advance bool) adapter.Outbound {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	generation := b.history.Generation()
-	if generation != b.generation {
+
+	var uncached profileSelection
+	selection := &uncached
+	dialed := &b.dialedTCP
+	switch network {
+	case N.NetworkTCP:
+		selection = &b.selectionTCP
+	case N.NetworkUDP:
+		selection = &b.selectionUDP
+		dialed = &b.dialedUDP
+	}
+	b.updateSelection(selection, network)
+	if len(selection.pool) == 0 {
+		return selection.fixed
+	}
+	if b.options.Strategy == "leastload" {
+		if advance {
+			return selection.pool[rand.IntN(len(selection.pool))]
+		}
+		return selection.pool[0]
+	}
+	if !advance {
+		if slices.Contains(selection.pool, *dialed) {
+			return *dialed
+		}
+		return selection.pool[b.next%uint64(len(selection.pool))]
+	}
+	if b.options.Strategy == "random" {
+		*dialed = selection.pool[rand.IntN(len(selection.pool))]
+	} else {
+		*dialed = selection.pool[b.next%uint64(len(selection.pool))]
+		b.next++
+	}
+	return *dialed
+}
+
+func (b *ProfileBalancer) updateSelection(selection *profileSelection, network string) {
+	b.probe.mu.RLock()
+	defer b.probe.mu.RUnlock()
+	eligibility := b.history.SelectionEligibility()
+	if eligibility.Generation != b.generation {
 		clear(b.observations)
 		b.dialedTCP, b.dialedUDP = nil, nil
-		b.generation = generation
+		b.generation = eligibility.Generation
 	}
+	key := profileSelectionKey{eligibility.Generation, eligibility.Revision, b.probe.revision}
+	if selection.matches(key, network) {
+		return
+	}
+	*selection = profileSelection{valid: true, key: key}
+	if len(b.selectors) != 0 {
+		selection.selectorSupport = make(map[*Selector]bool, len(b.selectors))
+		for _, selector := range b.selectors {
+			selection.selectorSupport[selector] = slices.Contains(selector.Network(), network)
+		}
+	}
+	b.buildSelection(selection, network, eligibility)
+}
+
+// The probe read lock keeps the measurements in one revision while rebuilding.
+func (b *ProfileBalancer) buildSelection(selection *profileSelection, network string, eligibility urltest.SelectionEligibility) {
 	strategy := b.options.Strategy
+	usePool := strategy == "random" || strategy == "roundrobin"
 	hasAllowedPrimary := false
-	var pool []adapter.Outbound
 	var firstUnseen adapter.Outbound
 	var observed []profileCandidate
 	var fastest profileCandidate
 	for _, candidate := range b.primary {
-		if b.history.IsExcluded(candidate.Tag()) {
+		tag := candidate.Tag()
+		if eligibility.IsExcluded(tag) {
 			continue
 		}
 		hasAllowedPrimary = true
-		if !slices.Contains(candidate.Network(), network) {
+		if !selection.supports(candidate, network) {
 			continue
 		}
-		history := b.probe.LoadURLTestHistoryForGeneration(candidate.Tag(), generation)
+		var history *adapter.URLTestHistory
+		if item, ok := b.probe.items[tag]; ok && item.generation == eligibility.Generation {
+			history = &item.result
+		}
 		switch adapter.URLTestHistoryStatus(history) {
 		case "":
-			if strategy == "random" || strategy == "roundrobin" {
-				pool = append(pool, candidate)
+			if usePool {
+				selection.pool = append(selection.pool, candidate)
 			} else if firstUnseen == nil {
 				firstUnseen = candidate
 			}
 		case adapter.URLTestStatusUnavailable:
 			if strategy == "leastload" {
-				b.observe(candidate.Tag(), history)
+				b.observe(tag, history)
 			}
 		case adapter.URLTestStatusAvailable:
-			if strategy == "random" || strategy == "roundrobin" {
-				pool = append(pool, candidate)
+			if usePool {
+				selection.pool = append(selection.pool, candidate)
 				continue
 			}
 			result := profileCandidate{outbound: candidate, delay: float64(history.Delay)}
 			if strategy == "leastping" {
-				if fastest.outbound == nil || compareProfileDelay(result, fastest) < 0 {
+				if fastest.outbound == nil || result.delay < fastest.delay {
 					fastest = result
 				}
 				continue
 			}
 			if strategy == "leastload" {
 				var failureRate float64
-				result.delay, result.jitter, failureRate = b.observe(candidate.Tag(), history)
+				result.delay, result.jitter, failureRate = b.observe(tag, history)
 				if b.options.MaxRTT > 0 && time.Duration(history.Delay)*time.Millisecond >= time.Duration(b.options.MaxRTT) ||
 					b.options.Tolerance > 0 && failureRate > b.options.Tolerance {
 					continue
 				}
-				if factor, loaded := b.costFactors[candidate.Tag()]; loaded {
+				if factor, loaded := b.costFactors[tag]; loaded {
 					result.jitter *= factor
 				}
 			}
 			observed = append(observed, result)
 		}
 	}
-	switch strategy {
-	case "random", "roundrobin":
-		if len(pool) != 0 {
-			dialed := &b.dialedTCP
-			if network == N.NetworkUDP {
-				dialed = &b.dialedUDP
-			}
-			if !advance {
-				if slices.Contains(pool, *dialed) {
-					return *dialed
-				}
-				return pool[b.next%uint64(len(pool))]
-			}
-			if strategy == "random" {
-				*dialed = pool[rand.IntN(len(pool))]
-			} else {
-				*dialed = pool[b.next%uint64(len(pool))]
-				b.next++
-			}
-			return *dialed
-		}
-	case "leastping":
-		if fastest.outbound != nil {
-			return fastest.outbound
-		}
-	case "leastload":
-		if selected := b.pickLeastLoad(observed, advance); selected != nil {
-			return selected
-		}
+	if len(observed) > 0 {
+		selection.pool = b.rankLeastLoad(observed)
 	}
-	hasFallback := hasAllowedPrimary && b.eligible(b.fallback, network)
+	if len(selection.pool) > 0 {
+		return
+	}
+	if fastest.outbound != nil {
+		selection.fixed = fastest.outbound
+		return
+	}
+	hasFallback := hasAllowedPrimary && b.fallback != nil && !eligibility.IsExcluded(b.fallback.Tag()) &&
+		selection.supports(b.fallback, network)
 	// Xray falls back until the observatory has a qualified weighted candidate.
 	if firstUnseen != nil && (!hasFallback || len(b.costFactors) == 0) {
-		return firstUnseen
+		selection.fixed = firstUnseen
+	} else if hasFallback {
+		selection.fixed = b.fallback
 	}
-	if hasFallback {
-		return b.fallback
-	}
-	return nil
-}
-
-func (b *ProfileBalancer) eligible(node adapter.Outbound, network string) bool {
-	return node != nil && !b.history.IsExcluded(node.Tag()) && slices.Contains(node.Network(), network)
 }
 
 func (b *ProfileBalancer) observe(tag string, result *adapter.URLTestHistory) (delay, jitter, failures float64) {
@@ -442,15 +528,16 @@ func (b *ProfileBalancer) observe(tag string, result *adapter.URLTestHistory) (d
 		window = &profileObservations{}
 		b.observations[tag] = window
 	}
-	if len(window.delays) == 0 || !result.Time.Equal(window.time) {
-		if len(window.delays) < b.options.Sampling {
-			window.delays = append(window.delays, result.Delay)
-		} else {
-			window.delays[window.next] = result.Delay
-			window.next = (window.next + 1) % len(window.delays)
-		}
-		window.time = result.Time
+	if len(window.delays) > 0 && result.Time.Equal(window.time) {
+		return window.delay, window.jitter, window.failureRate
 	}
+	if len(window.delays) < b.options.Sampling {
+		window.delays = append(window.delays, result.Delay)
+	} else {
+		window.delays[window.next] = result.Delay
+		window.next = (window.next + 1) % len(window.delays)
+	}
+	window.time = result.Time
 	var samples, failed int
 	var variance float64
 	for _, value := range window.delays {
@@ -468,13 +555,12 @@ func (b *ProfileBalancer) observe(tag string, result *adapter.URLTestHistory) (d
 	} else if samples > 1 {
 		jitter = math.Sqrt(max(0, variance) / float64(samples))
 	}
-	return delay, jitter, float64(failed) / float64(len(window.delays))
+	window.delay, window.jitter = delay, jitter
+	window.failureRate = float64(failed) / float64(len(window.delays))
+	return delay, jitter, window.failureRate
 }
 
-func (b *ProfileBalancer) pickLeastLoad(observed []profileCandidate, advance bool) adapter.Outbound {
-	if len(observed) == 0 {
-		return nil
-	}
+func (b *ProfileBalancer) rankLeastLoad(observed []profileCandidate) []adapter.Outbound {
 	sort.SliceStable(observed, func(i, j int) bool {
 		left, right := observed[i], observed[j]
 		if left.jitter != right.jitter {
@@ -498,21 +584,9 @@ func (b *ProfileBalancer) pickLeastLoad(observed []profileCandidate, advance boo
 			count = max(count, expected)
 		}
 	}
-	if count == 0 {
-		return nil
+	pool := make([]adapter.Outbound, count)
+	for i, candidate := range observed[:count] {
+		pool[i] = candidate.outbound
 	}
-	if advance {
-		return observed[rand.IntN(count)].outbound
-	}
-	return observed[0].outbound
-}
-
-func compareProfileDelay(left, right profileCandidate) int {
-	if left.delay < right.delay {
-		return -1
-	}
-	if left.delay > right.delay {
-		return 1
-	}
-	return 0
+	return pool
 }

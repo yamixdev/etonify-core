@@ -225,6 +225,102 @@ func TestProfileBalancerLeastLoadUsesProviderCosts(t *testing.T) {
 	require.Equal(t, preferred, balancer.Selected(N.NetworkTCP))
 }
 
+type profileTestCountedOutbound struct {
+	*profileTestOutbound
+	networkCalls int
+}
+
+func (o *profileTestCountedOutbound) Network() []string {
+	o.networkCalls++
+	return o.profileTestOutbound.Network()
+}
+
+func TestProfileBalancerLeastLoadCachedRanking(t *testing.T) {
+	a := &profileTestCountedOutbound{profileTestOutbound: &profileTestOutbound{tag: "a", networks: []string{N.NetworkTCP}}}
+	b := &profileTestOutbound{tag: "b", networks: []string{N.NetworkTCP, N.NetworkUDP}}
+	c := &profileTestOutbound{tag: "c", networks: []string{N.NetworkTCP, N.NetworkUDP}}
+	fallback := &profileTestOutbound{tag: "fallback", networks: []string{N.NetworkTCP, N.NetworkUDP}}
+	ctx, history := profileTestContext(a, b, c, fallback)
+	node, err := NewProfileBalancer(ctx, nil, log.NewNOPFactory().Logger(), "provider", option.ProfileBalancerOutboundOptions{
+		Outbounds: []string{"a", "b", "c"}, Fallback: "fallback", Strategy: "leastload", Sampling: 1,
+		Expected: 2, MaxRTT: badoption.Duration(80 * time.Millisecond),
+	})
+	require.NoError(t, err)
+	balancer := node.(*ProfileBalancer)
+	require.NoError(t, balancer.Start(adapter.StartStateStart, nil))
+	balancer.scheduler.autonomous = false
+	t.Cleanup(func() { require.NoError(t, balancer.Close()) })
+
+	at := time.Now()
+	recordProfileProbe(t, balancer, "a", adapter.URLTestHistory{Time: at, Delay: 10})
+	recordProfileProbe(t, balancer, "b", adapter.URLTestHistory{Time: at, Delay: 20})
+	recordProfileProbe(t, balancer, "c", adapter.URLTestHistory{Time: at, Delay: 80})
+	require.Same(t, a, balancer.Selected(N.NetworkTCP))
+	require.Same(t, b, balancer.Selected(N.NetworkUDP))
+	require.Equal(t, []adapter.Outbound{a, b}, balancer.selectionTCP.pool)
+	require.Equal(t, []adapter.Outbound{b}, balancer.selectionUDP.pool)
+
+	checks := a.networkCalls
+	history.StoreURLTestHistory("a", &adapter.URLTestHistory{Time: at.Add(time.Second), Delay: 100})
+	recordProfileProbe(t, balancer, "a", adapter.URLTestHistory{Time: at, Delay: 10, Error: "irrelevant diagnostic"})
+	for i := 0; i < 10; i++ {
+		_, err := balancer.DialContext(ctx, N.NetworkTCP, M.Socksaddr{})
+		require.Error(t, err)
+		require.Contains(t, []string{"a", "b"}, err.Error())
+		require.Same(t, a, balancer.Selected(N.NetworkTCP))
+	}
+	require.Equal(t, checks, a.networkCalls)
+
+	previous := history.SelectionEligibility()
+	balancer.RecordURLTestProfileProbe(previous.Generation, previous.Revision, "a", &adapter.URLTestHistory{
+		Time: at.Add(time.Second), Status: adapter.URLTestStatusUnavailable,
+	})
+	require.Same(t, b, balancer.Selected(N.NetworkTCP))
+	recordProfileProbe(t, balancer, "b", adapter.URLTestHistory{Time: at.Add(time.Second), Delay: 100})
+	require.Same(t, fallback, balancer.Selected(N.NetworkTCP))
+	require.Same(t, fallback, balancer.Selected(N.NetworkUDP))
+	recordProfileProbe(t, balancer, "b", adapter.URLTestHistory{Time: at.Add(2 * time.Second), Delay: 30})
+	require.Same(t, b, balancer.Selected(N.NetworkUDP))
+
+	history.SetExcludedTags([]string{"a", "b", "c"})
+	require.Nil(t, balancer.Selected(N.NetworkTCP))
+	history.SetExcludedTags(nil)
+	balancer.RecordURLTestProfileProbe(previous.Generation, previous.Revision, "a", &adapter.URLTestHistory{
+		Time: at.Add(3 * time.Second), Delay: 1,
+	})
+	require.Same(t, b, balancer.Selected(N.NetworkTCP))
+	history.ResetNetwork()
+	require.Same(t, a, balancer.Selected(N.NetworkTCP))
+	require.Empty(t, balancer.observations)
+}
+
+func TestProfileBalancerCachedSelectionTracksSelectorTransport(t *testing.T) {
+	tcp := &profileTestOutbound{tag: "tcp", networks: []string{N.NetworkTCP}}
+	udp := &profileTestOutbound{tag: "udp", networks: []string{N.NetworkUDP}}
+	selectorCtx, _ := profileTestContext(tcp, udp)
+	node, err := NewSelector(selectorCtx, nil, log.NewNOPFactory().Logger(), "selector", option.SelectorOutboundOptions{
+		Outbounds: []string{"tcp", "udp"},
+	})
+	require.NoError(t, err)
+	selector := node.(*Selector)
+	require.NoError(t, selector.Start(adapter.StartStateStart, nil))
+	fallback := &profileTestOutbound{tag: "fallback", networks: []string{N.NetworkTCP, N.NetworkUDP}}
+	ctx, _ := profileTestContext(selector, fallback)
+	node, err = NewProfileBalancer(ctx, nil, log.NewNOPFactory().Logger(), "provider", option.ProfileBalancerOutboundOptions{
+		Outbounds: []string{"selector"}, Fallback: "fallback", Strategy: "leastload",
+	})
+	require.NoError(t, err)
+	balancer := node.(*ProfileBalancer)
+	require.NoError(t, balancer.Start(adapter.StartStateStart, nil))
+	t.Cleanup(func() { require.NoError(t, balancer.Close()) })
+	recordProfileProbe(t, balancer, "selector", adapter.URLTestHistory{Time: time.Now(), Delay: 10})
+	require.Same(t, selector, balancer.Selected(N.NetworkTCP))
+	require.Same(t, fallback, balancer.Selected(N.NetworkUDP))
+	require.True(t, selector.SelectOutbound("udp"))
+	require.Same(t, fallback, balancer.Selected(N.NetworkTCP))
+	require.Same(t, selector, balancer.Selected(N.NetworkUDP))
+}
+
 func TestProfileBalancerProbeHistoryIsIndependentOfDiagnosticsAndOtherBalancers(t *testing.T) {
 	a := &profileTestOutbound{tag: "a", networks: []string{N.NetworkTCP}}
 	b := &profileTestOutbound{tag: "b", networks: []string{N.NetworkTCP}}

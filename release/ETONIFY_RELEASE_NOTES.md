@@ -1,5 +1,11 @@
 ## Etonify Core 1.15 alpha test base
 
+### 1.15.0-alpha.10-etonify.14
+
+- Pause adaptive status sampling when Android has no visible traffic display.
+- Send a compact selected-proxy snapshot to the background notification.
+- Reuse Xray balancer rankings between changes to probe results and eligibility.
+
 ### 1.15.0-alpha.10-etonify.13
 
 - Feed manual bulk latency checks into the active provider balancer using its configured probe settings.

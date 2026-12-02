@@ -29,11 +29,16 @@ import (
 	"github.com/gofrs/uuid/v5"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 const APIVersion = 4
+
+// GroupSnapshotModeHeader lets Android switch between full and compact
+// snapshots while the service starts or reloads.
+const GroupSnapshotModeHeader = "x-etonify-group-snapshot-mode"
 
 const (
 	urlTestPushMinInterval = 250 * time.Millisecond
@@ -71,6 +76,9 @@ type StartedService struct {
 	logLines                logRing
 	logSubscriber           *observable.Subscriber[*log.Entry]
 	logObserver             *observable.Observer[*log.Entry]
+	statusSamplingAccess    sync.Mutex
+	statusSamplingPaused    bool
+	statusSamplingChanged   chan struct{}
 	instance                *Instance
 	startedAt               time.Time
 	urlTestSubscriber       *observable.Subscriber[struct{}]
@@ -483,8 +491,34 @@ func (s *StartedService) ClearLogs(ctx context.Context, empty *emptypb.Empty) (*
 	return &emptypb.Empty{}, nil
 }
 
+// SetStatusSamplingPaused controls opt-in adaptive telemetry without closing
+// other command streams or changing the running service.
+func (s *StartedService) SetStatusSamplingPaused(paused bool) {
+	s.statusSamplingAccess.Lock()
+	defer s.statusSamplingAccess.Unlock()
+	if s.statusSamplingPaused == paused {
+		return
+	}
+	s.statusSamplingPaused = paused
+	if s.statusSamplingChanged != nil {
+		close(s.statusSamplingChanged)
+	}
+	s.statusSamplingChanged = make(chan struct{})
+}
+
+func (s *StartedService) statusSamplingState() (bool, <-chan struct{}) {
+	s.statusSamplingAccess.Lock()
+	defer s.statusSamplingAccess.Unlock()
+	if s.statusSamplingChanged == nil {
+		s.statusSamplingChanged = make(chan struct{})
+	}
+	return s.statusSamplingPaused, s.statusSamplingChanged
+}
+
 func (s *StartedService) SubscribeStatus(request *SubscribeStatusRequest, server grpc.ServerStreamingServer[Status]) error {
-	adaptive := request.Interval == adaptiveStatusInterval
+	if request.Interval == adaptiveStatusInterval {
+		return s.subscribeAdaptiveStatus(server)
+	}
 	interval := time.Duration(request.Interval)
 	if interval <= 0 {
 		interval = time.Second // Default to 1 second
@@ -492,14 +526,8 @@ func (s *StartedService) SubscribeStatus(request *SubscribeStatusRequest, server
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	status := s.readStatus(nil)
-	sampledAt := time.Now()
-	diagnosticsAt := sampledAt
-	idleSamples := 0
-	uploadTotal := status.UplinkTotal
-	downloadTotal := status.DownlinkTotal
 	for {
-		err := server.Send(status)
-		if err != nil {
+		if err := server.Send(status); err != nil {
 			return err
 		}
 		select {
@@ -509,38 +537,74 @@ func (s *StartedService) SubscribeStatus(request *SubscribeStatusRequest, server
 			return server.Context().Err()
 		case <-ticker.C:
 		}
-		var cachedDiagnostics *Status
-		if adaptive && time.Since(diagnosticsAt) < idleStatusInterval {
-			cachedDiagnostics = status
+		previous := status
+		status = s.readStatus(nil)
+		status.Uplink = status.UplinkTotal - previous.UplinkTotal
+		status.Downlink = status.DownlinkTotal - previous.DownlinkTotal
+	}
+}
+
+func (s *StartedService) subscribeAdaptiveStatus(server grpc.ServerStreamingServer[Status]) error {
+	ticker := time.NewTicker(time.Second)
+	ticker.Stop()
+	defer ticker.Stop()
+	var samplingChanged <-chan struct{}
+	var previous *Status
+	var sampledAt, diagnosticsAt time.Time
+	var idleSamples int
+	interval := time.Second
+	for {
+		paused, changed := s.statusSamplingState()
+		if changed != samplingChanged {
+			// A visibility change invalidates the baseline even when a pause
+			// and resume both happened before this goroutine was scheduled.
+			samplingChanged = changed
+			previous = nil
+			ticker.Stop()
 		}
-		wasTrafficAvailable := status.TrafficAvailable
-		status = s.readStatus(cachedDiagnostics)
-		upload := status.UplinkTotal - uploadTotal
-		download := status.DownlinkTotal - downloadTotal
-		uploadTotal = status.UplinkTotal
-		downloadTotal = status.DownlinkTotal
-		if adaptive {
+		if !paused {
+			var cachedDiagnostics *Status
+			if time.Since(diagnosticsAt) < idleStatusInterval {
+				cachedDiagnostics = previous
+			}
+			status := s.readStatus(cachedDiagnostics)
 			now := time.Now()
-			elapsed := now.Sub(sampledAt)
-			sampledAt = now
 			if cachedDiagnostics == nil {
 				diagnosticsAt = now
 			}
-			reset := upload < 0 || download < 0 || status.TrafficAvailable != wasTrafficAvailable
-			nextInterval := statusSampleInterval(&idleSamples, reset || upload != 0 || download != 0)
-			if nextInterval != interval {
-				interval = nextInterval
+			if previous == nil {
+				idleSamples = 0
+				interval = time.Second
 				ticker.Reset(interval)
-			}
-			if reset {
-				upload, download = 0, 0
 			} else {
-				upload = statusBytesPerSecond(upload, elapsed)
-				download = statusBytesPerSecond(download, elapsed)
+				upload := status.UplinkTotal - previous.UplinkTotal
+				download := status.DownlinkTotal - previous.DownlinkTotal
+				reset := upload < 0 || download < 0 || status.TrafficAvailable != previous.TrafficAvailable
+				nextInterval := statusSampleInterval(&idleSamples, reset || upload != 0 || download != 0)
+				if nextInterval != interval {
+					interval = nextInterval
+					ticker.Reset(interval)
+				}
+				if !reset {
+					elapsed := now.Sub(sampledAt)
+					status.Uplink = statusBytesPerSecond(upload, elapsed)
+					status.Downlink = statusBytesPerSecond(download, elapsed)
+				}
+			}
+			previous = status
+			sampledAt = now
+			if err := server.Send(status); err != nil {
+				return err
 			}
 		}
-		status.Uplink = upload
-		status.Downlink = download
+		select {
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		case <-server.Context().Done():
+			return server.Context().Err()
+		case <-samplingChanged:
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -589,9 +653,15 @@ func (s *StartedService) readStatus(cachedDiagnostics *Status) *Status {
 }
 
 func (s *StartedService) SubscribeGroups(empty *emptypb.Empty, server grpc.ServerStreamingServer[Groups]) error {
-	err := s.waitForStarted(server.Context())
-	if err != nil {
-		return err
+	var compact, managed bool
+	if modes := metadata.ValueFromIncomingContext(server.Context(), GroupSnapshotModeHeader); len(modes) == 1 {
+		compact = modes[0] == "compact"
+		managed = compact || modes[0] == "full"
+	}
+	if !managed {
+		if err := s.waitForStarted(server.Context()); err != nil {
+			return err
+		}
 	}
 	subscription, done, err := s.urlTestObserver.Subscribe()
 	if err != nil {
@@ -608,7 +678,11 @@ func (s *StartedService) SubscribeGroups(empty *emptypb.Empty, server grpc.Serve
 		s.serviceAccess.RLock()
 		var groups *Groups
 		if s.serviceStatus.Status == ServiceStatus_STARTED {
-			groups = s.readGroups()
+			if compact {
+				groups = s.readCompactGroups()
+			} else {
+				groups = s.readGroups()
+			}
 		} else {
 			groups = &Groups{}
 		}
@@ -672,6 +746,7 @@ func (s *StartedService) readGroups() *Groups {
 		}
 	}
 	var gs Groups
+	itemsByTag := make(map[string]*GroupItem)
 	for _, iGroup := range iGroups {
 		var g Group
 		g.Tag = iGroup.Tag()
@@ -687,22 +762,18 @@ func (s *StartedService) readGroups() *Groups {
 		}
 
 		for _, itemTag := range iGroup.All() {
+			if item := itemsByTag[itemTag]; item != nil {
+				g.Items = append(g.Items, item)
+				continue
+			}
 			itemOutbound, isLoaded := boxService.outboundManager.Outbound(itemTag)
 			if !isLoaded {
 				continue
 			}
 
-			var item GroupItem
-			item.Tag = itemTag
-			item.Type = itemOutbound.Type()
-			if history := historyStorage.LoadCurrentURLTestHistory(group.RealTag(itemOutbound, N.NetworkTCP)); history != nil {
-				item.UrlTestTime = history.Time.Unix()
-				item.UrlTestDelay = int32(history.Delay)
-				item.UrlTestStatus = adapter.URLTestHistoryStatus(history)
-				item.UrlTestError = history.Error
-				item.UrlTestErrorCode = history.ErrorCode
-			}
-			g.Items = append(g.Items, &item)
+			item := groupSnapshotItem(itemTag, itemOutbound.Type(), historyStorage.LoadCurrentURLTestHistory(group.RealTag(itemOutbound, N.NetworkTCP)))
+			itemsByTag[itemTag] = item
+			g.Items = append(g.Items, item)
 		}
 		if len(g.Items) == 0 {
 			continue
@@ -710,6 +781,49 @@ func (s *StartedService) readGroups() *Groups {
 		gs.Group = append(gs.Group, &g)
 	}
 	return &gs
+}
+
+func (s *StartedService) readCompactGroups() *Groups {
+	instance := s.instance
+	manager := instance.outboundManager
+	node, found := manager.Outbound("select")
+	if !found {
+		node = manager.Default()
+	}
+	groups := new(Groups)
+	visited := make(map[string]bool)
+	for node != nil {
+		current, isGroup := node.(adapter.OutboundGroup)
+		if !isGroup || visited[current.Tag()] {
+			break
+		}
+		visited[current.Tag()] = true
+		_, selectable := current.(*group.Selector)
+		entry := &Group{Tag: current.Tag(), Type: current.Type(), Selectable: selectable}
+		groups.Group = append(groups.Group, entry)
+		node = current.Selected(N.NetworkTCP)
+		if node == nil {
+			break
+		}
+		entry.Selected = node.Tag()
+		if _, nested := node.(adapter.OutboundGroup); !nested {
+			history := instance.urlTestHistoryStorage.LoadCurrentURLTestHistory(node.Tag())
+			entry.Items = []*GroupItem{groupSnapshotItem(node.Tag(), node.Type(), history)}
+		}
+	}
+	return groups
+}
+
+func groupSnapshotItem(tag, kind string, history *adapter.URLTestHistory) *GroupItem {
+	item := &GroupItem{Tag: tag, Type: kind}
+	if history != nil {
+		item.UrlTestTime = history.Time.Unix()
+		item.UrlTestDelay = int32(history.Delay)
+		item.UrlTestStatus = adapter.URLTestHistoryStatus(history)
+		item.UrlTestError = history.Error
+		item.UrlTestErrorCode = history.ErrorCode
+	}
+	return item
 }
 
 func (s *StartedService) GetClashModeStatus(ctx context.Context, empty *emptypb.Empty) (*ClashModeStatus, error) {

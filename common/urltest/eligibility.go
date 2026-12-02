@@ -6,6 +6,32 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 )
 
+type SelectionEligibility struct {
+	Generation   uint64
+	Revision     uint64
+	excludedTags map[string]struct{}
+}
+
+func (e SelectionEligibility) IsExcluded(tag string) bool {
+	_, excluded := e.excludedTags[tag]
+	return excluded
+}
+
+// SelectionEligibility captures the network and exclusions together for a
+// routing decision. SetExcludedTags replaces the map instead of modifying it.
+func (s *HistoryStorage) SelectionEligibility() SelectionEligibility {
+	if s == nil {
+		return SelectionEligibility{}
+	}
+	s.access.RLock()
+	defer s.access.RUnlock()
+	return SelectionEligibility{
+		Generation:   s.generation,
+		Revision:     s.eligibilityRevision,
+		excludedTags: s.excludedTags,
+	}
+}
+
 // SetExcludedTags replaces only runtime probe/automatic-selection eligibility.
 // Historical latency and manually selected groups are intentionally unchanged.
 func (s *HistoryStorage) SetExcludedTags(tags []string) {

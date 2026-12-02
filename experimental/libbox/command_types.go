@@ -59,7 +59,15 @@ func (g *OutboundGroup) GetItems() OutboundGroupItemIterator {
 type OutboundGroupIterator interface {
 	Next() *OutboundGroup
 	HasNext() bool
+	Compact() bool
 }
+
+type outboundGroupIterator struct {
+	*iterator[*OutboundGroup]
+	compact bool
+}
+
+func (i *outboundGroupIterator) Compact() bool { return i.compact }
 
 type OutboundGroupItem struct {
 	Tag              string
@@ -380,9 +388,9 @@ func statusMessageFromGRPC(status *daemon.Status) *StatusMessage {
 	}
 }
 
-func outboundGroupIteratorFromGRPC(groups *daemon.Groups) OutboundGroupIterator {
+func outboundGroupIteratorFromGRPC(groups *daemon.Groups, compact bool) OutboundGroupIterator {
 	if groups == nil || len(groups.Group) == 0 {
-		return newIterator([]*OutboundGroup{})
+		return &outboundGroupIterator{newIterator([]*OutboundGroup{}), compact}
 	}
 	var libboxGroups []*OutboundGroup
 	for _, g := range groups.Group {
@@ -406,7 +414,7 @@ func outboundGroupIteratorFromGRPC(groups *daemon.Groups) OutboundGroupIterator 
 		}
 		libboxGroups = append(libboxGroups, libboxGroup)
 	}
-	return newIterator(libboxGroups)
+	return &outboundGroupIterator{newIterator(libboxGroups), compact}
 }
 
 func urlTestUpdateFromGRPC(update *daemon.URLTestUpdate) *URLTestUpdate {

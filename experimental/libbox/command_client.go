@@ -36,6 +36,11 @@ type CommandClient struct {
 	clientAccess      sync.RWMutex
 	connectAccess     sync.Mutex
 	standalone        bool
+	groupModeAccess   sync.Mutex
+	managedGroups     bool
+	compactGroups     bool
+	groupMode         context.Context
+	cancelGroupMode   context.CancelFunc
 }
 
 type CommandClientOptions struct {
@@ -496,20 +501,67 @@ func (c *CommandClient) handleStatusStream(client daemon.StartedServiceClient, c
 	}
 }
 
-func (c *CommandClient) handleGroupStream(client daemon.StartedServiceClient, ctx context.Context) {
-	stream, err := client.SubscribeGroups(ctx, &emptypb.Empty{})
-	if err != nil {
-		c.handler.Disconnected(E.Cause(err, "subscribe groups").Error())
+// SetCompactGroupSnapshots changes only the group stream. Other commands and
+// active requests continue using the same connection.
+func (c *CommandClient) SetCompactGroupSnapshots(compact bool) {
+	c.groupModeAccess.Lock()
+	defer c.groupModeAccess.Unlock()
+	if c.managedGroups && c.compactGroups == compact {
 		return
 	}
+	c.managedGroups = true
+	c.compactGroups = compact
+	if c.cancelGroupMode != nil {
+		c.cancelGroupMode()
+	}
+	c.groupMode, c.cancelGroupMode = context.WithCancel(context.Background())
+}
 
+func (c *CommandClient) handleGroupStream(client daemon.StartedServiceClient, ctx context.Context) {
+	for ctx.Err() == nil {
+		c.groupModeAccess.Lock()
+		if c.groupMode == nil {
+			c.groupMode, c.cancelGroupMode = context.WithCancel(context.Background())
+		}
+		mode, managed, compact := c.groupMode, c.managedGroups, c.compactGroups
+		c.groupModeAccess.Unlock()
+
+		streamContext, cancel := context.WithCancel(ctx)
+		stopMode := context.AfterFunc(mode, cancel)
+		err := c.receiveGroupStream(client, streamContext, managed, compact)
+		stopMode()
+		cancel()
+		if mode.Err() != nil {
+			continue
+		}
+		if ctx.Err() == nil && err != nil {
+			c.handler.Disconnected(err.Error())
+		}
+		return
+	}
+}
+
+func (c *CommandClient) receiveGroupStream(client daemon.StartedServiceClient, ctx context.Context, managed, compact bool) error {
+	if managed {
+		snapshotMode := "full"
+		if compact {
+			snapshotMode = "compact"
+		}
+		ctx = metadata.AppendToOutgoingContext(ctx, daemon.GroupSnapshotModeHeader, snapshotMode)
+	}
+	stream, err := client.SubscribeGroups(ctx, &emptypb.Empty{})
+	if err != nil {
+		return E.Cause(err, "subscribe groups")
+	}
 	for {
 		groups, err := stream.Recv()
 		if err != nil {
-			c.handler.Disconnected(E.Cause(err, "groups stream recv").Error())
-			return
+			return E.Cause(err, "groups stream recv")
 		}
-		c.handler.WriteGroups(outboundGroupIteratorFromGRPC(groups))
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		c.handler.WriteGroups(outboundGroupIteratorFromGRPC(groups, compact))
 	}
 }
 

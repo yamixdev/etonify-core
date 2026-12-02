@@ -227,6 +227,10 @@ func (s *CommandServer) CloseService() error {
 	return s.StartedService.CloseService()
 }
 
+func (s *CommandServer) SetStatusSamplingPaused(paused bool) {
+	s.StartedService.SetStatusSamplingPaused(paused)
+}
+
 func (s *CommandServer) WriteMessage(level int32, message string) {
 	s.StartedService.WriteMessage(log.Level(level), message)
 }
