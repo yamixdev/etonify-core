@@ -71,7 +71,7 @@ func TestCommandGroupModeRestartsOnlyTheGroupStream(t *testing.T) {
 			t.Fatal("group stream did not deliver the requested snapshot")
 		}
 	}
-	for _, mode := range []string{"full", "compact", "full"} {
+	for _, mode := range []string{"changes", "compact", "changes"} {
 		client.SetCompactGroupSnapshots(mode == "compact")
 		select {
 		case got := <-requested:
@@ -81,6 +81,14 @@ func TestCommandGroupModeRestartsOnlyTheGroupStream(t *testing.T) {
 		}
 		await(frames, mode == "compact")
 	}
+	client.RefreshGroupSnapshots()
+	select {
+	case got := <-requested:
+		require.Equal(t, "changes", got)
+	case <-time.After(time.Second):
+		t.Fatal("group stream did not refresh for a newly attached UI")
+	}
+	await(frames, false)
 	cancel()
 	select {
 	case <-ended:

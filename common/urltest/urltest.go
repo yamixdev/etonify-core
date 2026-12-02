@@ -23,8 +23,11 @@ import (
 )
 
 type HistoryStorage struct {
+	probeAccess          sync.Mutex
+	inFlight             map[ProbeKey]*inFlightProbe
 	access               sync.RWMutex
 	generation           uint64
+	historyRevision      uint64
 	delayHistory         map[string]networkHistoryEntry
 	updateHooks          []*observable.Subscriber[struct{}]
 	selectionUpdateHooks []*observable.Subscriber[struct{}]
@@ -35,8 +38,11 @@ type HistoryStorage struct {
 	eligibilityCancel    context.CancelFunc
 }
 
+const defaultProbeURL = "https://www.gstatic.com/generate_204"
+
 type networkHistoryEntry struct {
 	generation uint64
+	revision   uint64
 	history    adapter.URLTestHistory
 }
 
@@ -157,10 +163,7 @@ func (s *HistoryStorage) StoreURLTestHistory(tag string, history *adapter.URLTes
 	}
 	historyCopy := *history
 	s.access.Lock()
-	s.delayHistory[tag] = networkHistoryEntry{
-		generation: s.generation,
-		history:    historyCopy,
-	}
+	s.storeLocked(tag, historyCopy)
 	updateHooks := append([]*observable.Subscriber[struct{}](nil), s.updateHooks...)
 	s.access.Unlock()
 	notifyUpdated(updateHooks)
@@ -198,14 +201,44 @@ func (s *HistoryStorage) StoreForGeneration(generation uint64, tag string, histo
 		return false
 	}
 	historyCopy := *history
-	s.delayHistory[tag] = networkHistoryEntry{
-		generation: generation,
-		history:    historyCopy,
-	}
+	s.storeLocked(tag, historyCopy)
 	hooks := append([]*observable.Subscriber[struct{}](nil), s.updateHooks...)
 	s.access.Unlock()
 	notifyUpdated(hooks)
 	return true
+}
+
+func (s *HistoryStorage) storeLocked(tag string, measurement adapter.URLTestHistory) {
+	entry, found := s.delayHistory[tag]
+	if found && entry.generation == s.generation && entry.history == measurement {
+		return
+	}
+	s.historyRevision++
+	s.delayHistory[tag] = networkHistoryEntry{
+		generation: s.generation, revision: s.historyRevision, history: measurement,
+	}
+}
+
+func (s *HistoryStorage) HistoryVersion() (generation, revision uint64) {
+	s.access.RLock()
+	defer s.access.RUnlock()
+	return s.generation, s.historyRevision
+}
+
+// VisitHistoryChanges reports current measurements recorded after a snapshot.
+// The callback runs under the read lock and must not call back into storage.
+func (s *HistoryStorage) VisitHistoryChanges(generation, revision uint64, visit func(string, adapter.URLTestHistory)) uint64 {
+	s.access.RLock()
+	defer s.access.RUnlock()
+	if s.generation == generation && revision != s.historyRevision {
+		for tag, entry := range s.delayHistory {
+			if entry.generation == generation && entry.revision > revision {
+				visit(tag, entry.history)
+			}
+		}
+		return s.historyRevision
+	}
+	return revision
 }
 
 func notifyUpdated(updateHooks []*observable.Subscriber[struct{}]) {
@@ -260,7 +293,7 @@ func urlTestAttempt(ctx context.Context, link string, detour N.Dialer) (uint16, 
 
 func urlTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err error) {
 	if link == "" {
-		link = "https://www.gstatic.com/generate_204"
+		link = defaultProbeURL
 	}
 	linkURL, err := url.Parse(link)
 	if err != nil {

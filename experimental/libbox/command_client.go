@@ -511,6 +511,17 @@ func (c *CommandClient) SetCompactGroupSnapshots(compact bool) {
 	}
 	c.managedGroups = true
 	c.compactGroups = compact
+	c.refreshGroupSnapshotsLocked()
+}
+
+// RefreshGroupSnapshots begins a fresh snapshot for a newly attached UI.
+func (c *CommandClient) RefreshGroupSnapshots() {
+	c.groupModeAccess.Lock()
+	defer c.groupModeAccess.Unlock()
+	c.refreshGroupSnapshotsLocked()
+}
+
+func (c *CommandClient) refreshGroupSnapshotsLocked() {
 	if c.cancelGroupMode != nil {
 		c.cancelGroupMode()
 	}
@@ -543,7 +554,7 @@ func (c *CommandClient) handleGroupStream(client daemon.StartedServiceClient, ct
 
 func (c *CommandClient) receiveGroupStream(client daemon.StartedServiceClient, ctx context.Context, managed, compact bool) error {
 	if managed {
-		snapshotMode := "full"
+		snapshotMode := "changes"
 		if compact {
 			snapshotMode = "compact"
 		}

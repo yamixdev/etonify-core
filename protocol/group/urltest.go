@@ -479,11 +479,6 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 	return result, nil
 }
 
-type urlTestResult struct {
-	delay uint16
-	err   error
-}
-
 type urlTestProbeHistory interface {
 	LoadURLTestHistoryForGeneration(tag string, generation uint64) *adapter.URLTestHistory
 	StoreForEligibility(generation, revision uint64, tag string, history *adapter.URLTestHistory) bool
@@ -580,43 +575,35 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 			}
 			b.checked[tag] = true
 			b.batch.Go(tag, func() (any, error) {
-				testCtx, cancel := context.WithTimeout(b.ctx, b.timeout)
 				if b.ctx.Err() != nil || b.history.IsExcluded(tag) || b.history.Generation() != b.networkGeneration {
-					cancel()
 					return nil, nil
 				}
-				defer cancel()
-				testChan := make(chan urlTestResult, 1)
-				go func() {
-					delay, testErr := urltest.URLTest(testCtx, link, detour)
-					testChan <- urlTestResult{delay, testErr}
-				}()
-				var testResult urlTestResult
-				select {
-				case testResult = <-testChan:
-				case <-testCtx.Done():
-					testResult.err = testCtx.Err()
+				testResult := b.history.Measure(b.ctx, urltest.ProbeKey{
+					Tag: tag, URL: link, Timeout: b.timeout,
+					NetworkGeneration: b.networkGeneration, Eligibility: b.eligibilityRevision,
+				}, func(ctx context.Context) (uint16, error) {
+					return urltest.URLTest(ctx, link, detour)
+				})
+				if b.ctx.Err() != nil {
+					return nil, nil
 				}
-				if testResult.err != nil {
-					if b.ctx.Err() != nil {
-						return nil, nil
-					}
-					b.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)
+				if testResult.Err != nil {
+					b.logger.Debug("outbound ", tag, " unavailable: ", testResult.Err)
 					b.probeHistory.StoreForEligibility(b.networkGeneration, b.eligibilityRevision, tag, &adapter.URLTestHistory{
-						Time: time.Now(), Status: adapter.URLTestStatusUnavailable,
+						Time: testResult.Time, Status: adapter.URLTestStatusUnavailable,
 						Error: "URL test failed", ErrorCode: "network",
 					})
 				} else {
-					b.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms")
+					b.logger.Debug("outbound ", tag, " available: ", testResult.Delay, "ms")
 					stored := b.probeHistory.StoreForEligibility(b.networkGeneration, b.eligibilityRevision, tag, &adapter.URLTestHistory{
-						Time:  time.Now(),
-						Delay: testResult.delay,
+						Time:  testResult.Time,
+						Delay: testResult.Delay,
 					})
 					if !stored {
 						return nil, nil
 					}
 					b.access.Lock()
-					b.result[tag] = testResult.delay
+					b.result[tag] = testResult.Delay
 					b.access.Unlock()
 				}
 				return nil, nil

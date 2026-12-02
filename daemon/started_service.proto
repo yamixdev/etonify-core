@@ -117,6 +117,8 @@ message Status {
 
 message Groups {
   repeated Group group = 1;
+  bool incrementalStream = 2;
+  bool incremental = 3;
 }
 
 message Group {

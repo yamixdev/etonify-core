@@ -644,10 +644,12 @@ func (x *Status) GetDownlinkTotal() int64 {
 }
 
 type Groups struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Group         []*Group               `protobuf:"bytes,1,rep,name=group,proto3" json:"group,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Group             []*Group               `protobuf:"bytes,1,rep,name=group,proto3" json:"group,omitempty"`
+	IncrementalStream bool                   `protobuf:"varint,2,opt,name=incrementalStream,proto3" json:"incrementalStream,omitempty"`
+	Incremental       bool                   `protobuf:"varint,3,opt,name=incremental,proto3" json:"incremental,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *Groups) Reset() {
@@ -685,6 +687,20 @@ func (x *Groups) GetGroup() []*Group {
 		return x.Group
 	}
 	return nil
+}
+
+func (x *Groups) GetIncrementalStream() bool {
+	if x != nil {
+		return x.IncrementalStream
+	}
+	return false
+}
+
+func (x *Groups) GetIncremental() bool {
+	if x != nil {
+		return x.Incremental
+	}
+	return false
 }
 
 type Group struct {
@@ -8273,9 +8289,11 @@ const file_daemon_started_service_proto_rawDesc = "" +
 	"\x06uplink\x18\x06 \x01(\x03R\x06uplink\x12\x1a\n" +
 	"\bdownlink\x18\a \x01(\x03R\bdownlink\x12 \n" +
 	"\vuplinkTotal\x18\b \x01(\x03R\vuplinkTotal\x12$\n" +
-	"\rdownlinkTotal\x18\t \x01(\x03R\rdownlinkTotal\"-\n" +
+	"\rdownlinkTotal\x18\t \x01(\x03R\rdownlinkTotal\"}\n" +
 	"\x06Groups\x12#\n" +
-	"\x05group\x18\x01 \x03(\v2\r.daemon.GroupR\x05group\"\xae\x01\n" +
+	"\x05group\x18\x01 \x03(\v2\r.daemon.GroupR\x05group\x12,\n" +
+	"\x11incrementalStream\x18\x02 \x01(\bR\x11incrementalStream\x12 \n" +
+	"\vincremental\x18\x03 \x01(\bR\vincremental\"\xae\x01\n" +
 	"\x05Group\x12\x10\n" +
 	"\x03tag\x18\x01 \x01(\tR\x03tag\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12\x1e\n" +

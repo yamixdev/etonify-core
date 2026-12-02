@@ -60,14 +60,20 @@ type OutboundGroupIterator interface {
 	Next() *OutboundGroup
 	HasNext() bool
 	Compact() bool
+	IncrementalStream() bool
+	Incremental() bool
 }
 
 type outboundGroupIterator struct {
 	*iterator[*OutboundGroup]
-	compact bool
+	compact           bool
+	incrementalStream bool
+	incremental       bool
 }
 
-func (i *outboundGroupIterator) Compact() bool { return i.compact }
+func (i *outboundGroupIterator) Compact() bool           { return i.compact }
+func (i *outboundGroupIterator) IncrementalStream() bool { return i.incrementalStream }
+func (i *outboundGroupIterator) Incremental() bool       { return i.incremental }
 
 type OutboundGroupItem struct {
 	Tag              string
@@ -389,11 +395,8 @@ func statusMessageFromGRPC(status *daemon.Status) *StatusMessage {
 }
 
 func outboundGroupIteratorFromGRPC(groups *daemon.Groups, compact bool) OutboundGroupIterator {
-	if groups == nil || len(groups.Group) == 0 {
-		return &outboundGroupIterator{newIterator([]*OutboundGroup{}), compact}
-	}
 	var libboxGroups []*OutboundGroup
-	for _, g := range groups.Group {
+	for _, g := range groups.GetGroup() {
 		libboxGroup := &OutboundGroup{
 			Tag:        g.Tag,
 			Type:       g.Type,
@@ -414,7 +417,10 @@ func outboundGroupIteratorFromGRPC(groups *daemon.Groups, compact bool) Outbound
 		}
 		libboxGroups = append(libboxGroups, libboxGroup)
 	}
-	return &outboundGroupIterator{newIterator(libboxGroups), compact}
+	return &outboundGroupIterator{
+		iterator: newIterator(libboxGroups), compact: compact,
+		incrementalStream: groups.GetIncrementalStream(), incremental: groups.GetIncremental(),
+	}
 }
 
 func urlTestUpdateFromGRPC(update *daemon.URLTestUpdate) *URLTestUpdate {

@@ -7,6 +7,7 @@ import (
 	"runtime"
 	runtimeDebug "runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -36,8 +37,8 @@ import (
 
 const APIVersion = 4
 
-// GroupSnapshotModeHeader lets Android switch between full and compact
-// snapshots while the service starts or reloads.
+// GroupSnapshotModeHeader lets Android switch between incremental foreground
+// updates and compact notification snapshots across runtime reloads.
 const GroupSnapshotModeHeader = "x-etonify-group-snapshot-mode"
 
 const (
@@ -83,6 +84,7 @@ type StartedService struct {
 	startedAt               time.Time
 	urlTestSubscriber       *observable.Subscriber[struct{}]
 	urlTestObserver         *observable.Observer[struct{}]
+	groupSelectionRevision  atomic.Uint64
 	urlTestUpdateSubscriber *observable.Subscriber[*URLTestUpdate]
 	urlTestUpdateObserver   *observable.Observer[*URLTestUpdate]
 	urlTestSessionAccess    sync.Mutex
@@ -653,10 +655,11 @@ func (s *StartedService) readStatus(cachedDiagnostics *Status) *Status {
 }
 
 func (s *StartedService) SubscribeGroups(empty *emptypb.Empty, server grpc.ServerStreamingServer[Groups]) error {
-	var compact, managed bool
+	var compact, managed, incremental bool
 	if modes := metadata.ValueFromIncomingContext(server.Context(), GroupSnapshotModeHeader); len(modes) == 1 {
 		compact = modes[0] == "compact"
-		managed = compact || modes[0] == "full"
+		incremental = modes[0] == "changes"
+		managed = compact || incremental || modes[0] == "full"
 	}
 	if !managed {
 		if err := s.waitForStarted(server.Context()); err != nil {
@@ -674,24 +677,30 @@ func (s *StartedService) SubscribeGroups(empty *emptypb.Empty, server grpc.Serve
 	}
 	defer s.serviceStatusObserver.UnSubscribe(statusSubscription)
 	var lastSendTime time.Time
+	var state groupSnapshotState
 	for {
 		s.serviceAccess.RLock()
 		var groups *Groups
 		if s.serviceStatus.Status == ServiceStatus_STARTED {
 			if compact {
 				groups = s.readCompactGroups()
+			} else if incremental {
+				groups = state.readChanges(s)
 			} else {
 				groups = s.readGroups()
 			}
 		} else {
-			groups = &Groups{}
+			state = groupSnapshotState{}
+			groups = &Groups{IncrementalStream: incremental}
 		}
 		s.serviceAccess.RUnlock()
-		err = server.Send(groups)
-		if err != nil {
-			return err
+		if groups != nil {
+			err = server.Send(groups)
+			if err != nil {
+				return err
+			}
+			lastSendTime = time.Now()
 		}
-		lastSendTime = time.Now()
 		select {
 		case <-subscription:
 		case <-statusSubscription:
@@ -959,6 +968,7 @@ func (s *StartedService) SelectOutbound(ctx context.Context, request *SelectOutb
 	if !selector.SelectOutbound(request.OutboundTag) {
 		return nil, status.Error(codes.NotFound, "outbound not found in selector: "+request.OutboundTag)
 	}
+	s.groupSelectionRevision.Add(1)
 	s.urlTestSubscriber.Emit(struct{}{})
 	return &emptypb.Empty{}, nil
 }

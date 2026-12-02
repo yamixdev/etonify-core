@@ -567,14 +567,20 @@ func (s *StartedService) runURLTestSessionWithProbe(ctx context.Context, session
 			if probeContext.Err() != nil || session.isSuppressed(target.tag) {
 				break
 			}
-			measurement, probeErr := probeURLTestTarget(probeContext, target, check.link, check.timeout, runProbe)
+			measurement := session.instance.urlTestHistoryStorage.Measure(probeContext, urltest.ProbeKey{
+				Tag: target.tag, URL: check.link, Timeout: check.timeout,
+				NetworkGeneration: session.networkGeneration, Eligibility: revision,
+			}, func(ctx context.Context) (uint16, error) {
+				return runProbe(ctx, check.link, target.outbound)
+			})
 			if i == 0 {
-				delay, err = measurement, probeErr
+				delay, err = measurement.Delay, measurement.Err
 			}
 			if probeContext.Err() != nil || session.isSuppressed(target.tag) || !s.isCurrentURLTestSession(sessionKey, session) {
 				break
 			}
-			result := urlTestProbeHistory(measurement, probeErr)
+			result := urlTestProbeHistory(measurement.Delay, measurement.Err)
+			result.Time = measurement.Time
 			for _, observer := range check.observers {
 				observer.RecordURLTestProfileProbe(session.networkGeneration, revision, target.tag, result)
 			}

@@ -73,7 +73,7 @@ func (s *HistoryStorage) StoreForEligibility(generation, revision uint64, tag st
 		s.access.Unlock()
 		return false
 	}
-	s.delayHistory[tag] = networkHistoryEntry{generation: generation, history: *history}
+	s.storeLocked(tag, *history)
 	hooks := append(s.updateHooks[:0:0], s.updateHooks...)
 	s.access.Unlock()
 	notifyUpdated(hooks)

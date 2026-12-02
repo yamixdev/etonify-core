@@ -105,7 +105,7 @@ func TestManagedGroupStreamCanSubscribeWhileCoreIsReloading(t *testing.T) {
 	s := NewStartedService(ServiceOptions{Context: context.Background()})
 	t.Cleanup(s.Close)
 	s.serviceStatus = &ServiceStatus{Status: ServiceStatus_STOPPING}
-	for _, mode := range []string{"full", "compact"} {
+	for _, mode := range []string{"full", "compact", "changes"} {
 		ctx, cancel := context.WithCancel(context.Background())
 		ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(GroupSnapshotModeHeader, mode))
 		stream := &snapshotTestStream{ctx: ctx, cancel: cancel}
@@ -113,4 +113,61 @@ func TestManagedGroupStreamCanSubscribeWhileCoreIsReloading(t *testing.T) {
 		require.NotNil(t, stream.groups)
 		require.Empty(t, stream.groups.Group)
 	}
+}
+
+func TestIncrementalGroupSnapshotResendsSelectionWithoutUnchangedMemberships(t *testing.T) {
+	active := snapshotTestLeaf{mockLeafOutbound{tag: "active"}}
+	backup := snapshotTestLeaf{mockLeafOutbound{tag: "backup"}}
+	provider := &snapshotTestGroup{selectionTestGroup{
+		tag: "provider", children: []string{"active", "backup"},
+		selected: map[string]adapter.Outbound{N.NetworkTCP: active},
+	}}
+	selector := &snapshotTestGroup{selectionTestGroup{
+		tag: "select", children: []string{"provider"},
+		selected: map[string]adapter.Outbound{N.NetworkTCP: provider},
+	}}
+	manager := snapshotTestManager{
+		selectionTestManager: selectionTestManager{outbounds: map[string]adapter.Outbound{
+			"select": selector, "provider": provider, "active": active, "backup": backup,
+		}},
+		ordered: []adapter.Outbound{selector, provider, active, backup},
+	}
+	history := urltest.NewHistoryStorage()
+	history.StoreURLTestHistory("active", &adapter.URLTestHistory{Time: time.Now(), Delay: 42})
+	history.StoreURLTestHistory("backup", &adapter.URLTestHistory{Time: time.Now(), Delay: 73})
+	s := &StartedService{instance: &Instance{outboundManager: manager, urlTestHistoryStorage: history}}
+	var state groupSnapshotState
+	full := state.readChanges(s)
+	require.True(t, full.IncrementalStream)
+	require.False(t, full.Incremental)
+	require.Len(t, full.Group[1].Items, 2)
+	require.Nil(t, state.readChanges(s))
+
+	provider.selected[N.NetworkTCP] = backup
+	change := state.readChanges(s)
+	require.True(t, change.Incremental)
+	require.Equal(t, "provider", change.Group[0].Selected)
+	require.Equal(t, "backup", change.Group[1].Selected)
+	require.Len(t, change.Group[0].Items, 2)
+	require.Equal(t, "provider", change.Group[0].Items[0].Tag)
+	require.Equal(t, "backup", change.Group[0].Items[1].Tag)
+	require.Empty(t, change.Group[1].Items)
+
+	s.groupSelectionRevision.Add(1)
+	change = state.readChanges(s)
+	require.True(t, change.Incremental)
+	require.Equal(t, "provider", change.Group[0].Selected)
+	require.Equal(t, "backup", change.Group[0].Items[0].Tag)
+
+	history.StoreURLTestHistory("active", &adapter.URLTestHistory{Time: time.Now(), Delay: 58})
+	change = state.readChanges(s)
+	require.Equal(t, "active", change.Group[0].Items[0].Tag)
+	require.EqualValues(t, 58, change.Group[0].Items[0].UrlTestDelay)
+	require.Nil(t, state.readChanges(s))
+
+	history.ResetNetwork()
+	full = state.readChanges(s)
+	require.False(t, full.Incremental)
+	require.Zero(t, full.Group[1].Items[0].UrlTestDelay)
+	require.Zero(t, full.Group[1].Items[1].UrlTestDelay)
 }
