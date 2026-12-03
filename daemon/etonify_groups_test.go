@@ -168,6 +168,21 @@ func TestIncrementalGroupSnapshotResendsSelectionWithoutUnchangedMemberships(t *
 	require.EqualValues(t, 58, change.Group[0].Items[0].UrlTestDelay)
 	require.Nil(t, state.readChanges(s))
 
+	history.DeleteURLTestHistory("backup")
+	change = state.readChanges(s)
+	require.NotNil(t, change)
+	require.True(t, change.Incremental)
+	require.Len(t, change.Group[0].Items, 2)
+	for index, tag := range []string{"backup", "provider"} {
+		item := change.Group[0].Items[index]
+		require.Equal(t, tag, item.Tag)
+		require.Equal(t, "cleared", item.UrlTestStatus)
+		require.Zero(t, item.UrlTestDelay)
+	}
+	require.Nil(t, state.readChanges(s))
+	require.Equal(t, "cleared", s.readGroups().Group[1].Items[1].UrlTestStatus)
+	require.Equal(t, "cleared", s.readCompactGroups().Group[1].Items[0].UrlTestStatus)
+
 	history.ResetNetwork()
 	full = state.readChanges(s)
 	require.False(t, full.Incremental)

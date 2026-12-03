@@ -41,6 +41,7 @@ func TestEtonifyCapabilities(t *testing.T) {
 	require.Equal(t, 4, capabilities.APIVersion)
 	require.True(t, capabilities.SupportsConfigCheck)
 	require.True(t, capabilities.SupportsProviderBalancerCosts)
+	require.True(t, capabilities.SupportsXrayTCPFragment)
 	require.True(t, capabilities.SupportsCloseConnections)
 	require.True(t, capabilities.SupportsRealitySpiderX)
 	require.True(t, capabilities.SupportsXHTTP)

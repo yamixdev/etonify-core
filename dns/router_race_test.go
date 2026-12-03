@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	R "github.com/sagernet/sing-box/route/rule"
+	"github.com/sagernet/sing/common/json/badoption"
 
 	mDNS "github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
@@ -209,6 +210,39 @@ func routeRule(server string, speculative bool) option.DNSRule {
 				},
 			},
 		},
+	}
+}
+
+func TestDNSEvaluateReturnsMatchingAddressBeforeFakeIPFallback(t *testing.T) {
+	tests := []struct {
+		name        string
+		address     string
+		exchangeErr error
+		want        string
+	}{
+		{name: "GeoIP match", address: "203.0.113.42", want: "203.0.113.42"},
+		{name: "GeoIP miss", address: "192.0.2.42", want: "198.18.0.1"},
+		{name: "resolver unavailable", exchangeErr: context.DeadlineExceeded, want: "198.18.0.1"},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			remoteAddress, _ := netip.ParseAddr(testCase.address)
+			remote := &fakeDNSTransport{
+				tag: "remote", immediate: true, address: remoteAddress, exchangeErr: testCase.exchangeErr,
+			}
+			fakeIP := &fakeDNSTransport{
+				tag: "fakeip", immediate: true, address: netip.MustParseAddr("198.18.0.1"),
+			}
+			evaluate := evaluateRule("remote", "", false)
+			evaluate.DefaultOptions.QueryType = []option.DNSQueryType{option.DNSQueryType(mDNS.TypeA)}
+			respond := respondRule("", false, false)
+			prefix := badoption.Prefixable(netip.MustParsePrefix("203.0.113.0/24"))
+			respond.DefaultOptions.IPCIDR = []*badoption.Prefixable{&prefix}
+			rules := raceTestRules(t, []option.DNSRule{evaluate, respond, routeRule("fakeip", false)})
+			result := raceTestExchange(raceTestRouter(t, remote, fakeIP), rules)
+			require.NoError(t, result.err)
+			require.Equal(t, netip.MustParseAddr(testCase.want), responseAddress(t, result.response))
+		})
 	}
 }
 

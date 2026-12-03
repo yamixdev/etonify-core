@@ -10,33 +10,57 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestHistoryChangesDeduplicateAndSkipDeletedEntries(t *testing.T) {
+func TestHistoryChangesDeduplicateAndReportDeletedEntries(t *testing.T) {
 	storage := NewHistoryStorage()
 	storage.StoreURLTestHistory("untouched", &adapter.URLTestHistory{Delay: 10})
+	at := time.Now()
+	storage.StoreURLTestHistory("gone", &adapter.URLTestHistory{Time: at, Delay: 30})
 	generation, revision := storage.HistoryVersion()
 	storage.StoreURLTestHistory("proxy", &adapter.URLTestHistory{Delay: 20})
-	storage.StoreURLTestHistory("gone", &adapter.URLTestHistory{Delay: 30})
+	storage.DeleteURLTestHistory("gone")
 	storage.DeleteURLTestHistory("gone")
 	storage.StoreURLTestHistory("proxy", &adapter.URLTestHistory{Delay: 40})
-	visits := 0
+	changes := make(map[string]adapter.URLTestHistory)
 	latest := storage.VisitHistoryChanges(generation, revision, func(tag string, history adapter.URLTestHistory) {
-		visits++
-		require.Equal(t, "proxy", tag)
-		require.Equal(t, uint16(40), history.Delay)
+		require.NotContains(t, changes, tag)
+		changes[tag] = history
 	})
-	require.Equal(t, 1, visits)
+	require.Equal(t, map[string]adapter.URLTestHistory{
+		"gone":  {Time: at, Status: "cleared"},
+		"proxy": {Delay: 40},
+	}, changes)
 	require.Equal(t, revision+3, latest)
+	require.Nil(t, storage.LoadFallbackURLTestHistory("gone"))
+	require.Nil(t, storage.LoadURLTestHistoryForGeneration("gone", generation))
+
+	storage.StoreURLTestHistory("gone", &adapter.URLTestHistory{Delay: 71})
+	storage.VisitHistoryChanges(generation, revision, func(tag string, history adapter.URLTestHistory) {
+		if tag == "gone" {
+			require.Equal(t, uint16(71), history.Delay)
+			require.Empty(t, history.Status)
+		}
+	})
 }
 
 func TestHistoryChangesRecoverAfterJournalWrapAndNetworkReset(t *testing.T) {
 	storage := NewHistoryStorage()
+	storage.StoreURLTestHistory("deleted", &adapter.URLTestHistory{Delay: 42})
 	generation, revision := storage.HistoryVersion()
+	storage.DeleteURLTestHistory("deleted")
 	for i := range historyChangeCapacity + 2 {
 		storage.StoreURLTestHistory(strconv.Itoa(i), &adapter.URLTestHistory{Delay: uint16(i + 1)})
 	}
 	visits := 0
-	latest := storage.VisitHistoryChanges(generation, revision, func(string, adapter.URLTestHistory) { visits++ })
-	require.Equal(t, historyChangeCapacity+2, visits)
+	sawDeletion := false
+	latest := storage.VisitHistoryChanges(generation, revision, func(tag string, history adapter.URLTestHistory) {
+		visits++
+		if tag == "deleted" {
+			require.Equal(t, "cleared", history.Status)
+			sawDeletion = true
+		}
+	})
+	require.True(t, sawDeletion)
+	require.Equal(t, historyChangeCapacity+3, visits)
 	visits = 0
 	storage.VisitHistoryChanges(generation, latest-1, func(tag string, _ adapter.URLTestHistory) {
 		visits++

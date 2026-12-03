@@ -3,6 +3,7 @@ package urltest
 import (
 	"context"
 	"crypto/tls"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -116,6 +117,16 @@ func (s *HistoryStorage) LoadFallbackURLTestHistory(tag string) *adapter.URLTest
 // network generation. Callers that present telemetry must use this method so
 // a Wi-Fi result is never reported as a cellular result after a handover.
 func (s *HistoryStorage) LoadCurrentURLTestHistory(tag string) *adapter.URLTestHistory {
+	history := s.LoadCurrentURLTestSnapshot(tag)
+	if history != nil && history.Status == adapter.URLTestStatusCleared {
+		return nil
+	}
+	return history
+}
+
+// LoadCurrentURLTestSnapshot includes invalidation markers so a subscriber
+// rejoining the stream can clear measurements it saw before detaching.
+func (s *HistoryStorage) LoadCurrentURLTestSnapshot(tag string) *adapter.URLTestHistory {
 	if s == nil {
 		return nil
 	}
@@ -143,7 +154,7 @@ func (s *HistoryStorage) loadURLTestHistory(tag string, generation *uint64) *ada
 	s.access.RLock()
 	defer s.access.RUnlock()
 	entry, loaded := s.delayHistory[tag]
-	if !loaded ||
+	if !loaded || entry.history.Status == adapter.URLTestStatusCleared ||
 		(generation != nil && (*generation != s.generation || entry.generation != *generation)) {
 		return nil
 	}
@@ -153,7 +164,18 @@ func (s *HistoryStorage) loadURLTestHistory(tag string, generation *uint64) *ada
 
 func (s *HistoryStorage) DeleteURLTestHistory(tag string) {
 	s.access.Lock()
-	delete(s.delayHistory, tag)
+	entry, found := s.delayHistory[tag]
+	if !found || entry.history.Status == adapter.URLTestStatusCleared {
+		s.access.Unlock()
+		return
+	}
+	if entry.generation == s.generation {
+		s.storeLocked(tag, adapter.URLTestHistory{
+			Time: entry.history.Time, Status: adapter.URLTestStatusCleared,
+		})
+	} else {
+		delete(s.delayHistory, tag)
+	}
 	updateHooks := append([]*observable.Subscriber[struct{}](nil), s.updateHooks...)
 	s.access.Unlock()
 	notifyUpdated(updateHooks)
@@ -190,6 +212,11 @@ func (s *HistoryStorage) ResetNetwork() {
 	s.access.Lock()
 	s.generation++
 	s.historyChangeStart = s.historyRevision
+	for tag, entry := range s.delayHistory {
+		if entry.history.Status == adapter.URLTestStatusCleared {
+			delete(s.delayHistory, tag)
+		}
+	}
 	hooks := append([]*observable.Subscriber[struct{}](nil), s.updateHooks...)
 	s.access.Unlock()
 	notifyUpdated(hooks)
@@ -238,7 +265,8 @@ func (s *HistoryStorage) HistoryVersion() (generation, revision uint64) {
 	return s.generation, s.historyRevision
 }
 
-// VisitHistoryChanges reports current measurements recorded after a snapshot.
+// VisitHistoryChanges reports current measurements and invalidations recorded
+// after a snapshot.
 // The callback runs under the read lock and must not call back into storage.
 func (s *HistoryStorage) VisitHistoryChanges(generation, revision uint64, visit func(string, adapter.URLTestHistory)) uint64 {
 	s.access.RLock()
@@ -367,6 +395,11 @@ func urlTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err e
 		return
 	}
 	resp.Body.Close()
-	t = uint16(time.Since(start) / time.Millisecond)
+	t = measuredDelay(time.Since(start))
 	return
+}
+
+func measuredDelay(elapsed time.Duration) uint16 {
+	// Zero is reserved for an unsuccessful test or a missing measurement.
+	return uint16(min(max(elapsed.Milliseconds(), 1), math.MaxUint16))
 }

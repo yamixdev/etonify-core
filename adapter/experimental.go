@@ -22,6 +22,9 @@ type URLTestHistory struct {
 const (
 	URLTestStatusAvailable   = "available"
 	URLTestStatusUnavailable = "unavailable"
+	// URLTestStatusCleared is a group snapshot marker for an invalidated
+	// measurement. It does not represent a new probe or a failed URL test.
+	URLTestStatusCleared = "cleared"
 )
 
 func URLTestHistoryIsAvailable(history *URLTestHistory) bool {

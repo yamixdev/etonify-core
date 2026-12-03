@@ -81,14 +81,14 @@ func (state *groupSnapshotState) readChanges(service *StartedService) *Groups {
 
 	// Latency is keyed by outbound, independently of membership. Keep complete
 	// selection metadata for consumers which missed intermediate selections.
-	var changed map[string]bool
+	var changed map[string]adapter.URLTestHistory
 	var items []*GroupItem
 	state.revision = history.VisitHistoryChanges(generation, state.revision, func(tag string, measurement adapter.URLTestHistory) {
 		if kind, found := state.members[tag]; found {
 			if changed == nil {
-				changed = make(map[string]bool)
+				changed = make(map[string]adapter.URLTestHistory)
 			}
-			changed[tag] = true
+			changed[tag] = measurement
 			items = append(items, groupSnapshotItem(tag, kind, &measurement))
 		}
 	})
@@ -101,11 +101,19 @@ func (state *groupSnapshotState) readChanges(service *StartedService) *Groups {
 		leaf := state.selectedLeaf(tag)
 		previous := state.aliases[tag]
 		state.aliases[tag] = leaf
-		if !changed[leaf] && leaf == previous {
+		if result, found := changed[leaf]; found {
+			items = append(items, groupSnapshotItem(tag, kind, &result))
+			continue
+		}
+		if leaf == previous {
 			continue
 		}
 		if result := history.LoadURLTestHistoryForGeneration(leaf, generation); result != nil {
 			items = append(items, groupSnapshotItem(tag, kind, result))
+		} else {
+			items = append(items, groupSnapshotItem(tag, kind, &adapter.URLTestHistory{
+				Status: adapter.URLTestStatusCleared,
+			}))
 		}
 	}
 	if !selectionChanged && len(items) == 0 {
@@ -119,9 +127,11 @@ func (state *groupSnapshotState) readChanges(service *StartedService) *Groups {
 	}
 	if root != nil {
 		leaf := state.selectedLeaf(root.Tag())
-		if kind, found := state.members[leaf]; found && !changed[leaf] {
-			if result := history.LoadURLTestHistoryForGeneration(leaf, generation); result != nil {
-				items = append(items, groupSnapshotItem(leaf, kind, result))
+		if kind, found := state.members[leaf]; found {
+			if _, sent := changed[leaf]; !sent {
+				if result := history.LoadURLTestHistoryForGeneration(leaf, generation); result != nil {
+					items = append(items, groupSnapshotItem(leaf, kind, result))
+				}
 			}
 		}
 	}

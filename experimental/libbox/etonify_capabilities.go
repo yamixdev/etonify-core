@@ -41,6 +41,7 @@ type etonifyCapabilitySet struct {
 	SupportsConfigCheck                     bool     `json:"supports_config_check"`
 	SupportsProviderProfiles                bool     `json:"supports_provider_profiles"`
 	SupportsProviderBalancerCosts           bool     `json:"supports_provider_balancer_costs"`
+	SupportsXrayTCPFragment                 bool     `json:"supports_xray_tcp_fragment"`
 	SupportsCloseConnections                bool     `json:"supports_close_connections"`
 	SupportsRealitySpiderX                  bool     `json:"supports_reality_spider_x"`
 	SupportsXHTTP                           bool     `json:"supports_xhttp"`
@@ -91,6 +92,7 @@ func EtonifyCapabilities() string {
 		SupportsConfigCheck:               true,
 		SupportsProviderProfiles:          true,
 		SupportsProviderBalancerCosts:     true,
+		SupportsXrayTCPFragment:           true,
 		SupportsCloseConnections:          true,
 		SupportsRealitySpiderX:            true,
 		SupportsXHTTP:                     true,

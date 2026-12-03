@@ -193,6 +193,44 @@ func TestProfileBalancerLeastLoadFavorsStableNode(t *testing.T) {
 	require.Equal(t, b, balancer.Selected(N.NetworkTCP))
 }
 
+func TestProfileBalancerLeastLoadRecordsProbesBetweenSelections(t *testing.T) {
+	fast := &profileTestOutbound{tag: "fast", networks: []string{N.NetworkTCP, N.NetworkUDP}}
+	stable := &profileTestOutbound{tag: "stable", networks: []string{N.NetworkTCP, N.NetworkUDP}}
+	ctx, history := profileTestContext(fast, stable)
+	node, err := NewProfileBalancer(ctx, nil, log.NewNOPFactory().Logger(), "provider", option.ProfileBalancerOutboundOptions{
+		Outbounds: []string{"fast", "stable"}, Strategy: "leastload", Sampling: 2, Tolerance: 0.1,
+	})
+	require.NoError(t, err)
+	balancer := node.(*ProfileBalancer)
+	require.NoError(t, balancer.Start(adapter.StartStateStart, nil))
+	t.Cleanup(func() { require.NoError(t, balancer.Close()) })
+
+	at := time.Now()
+	timeout := adapter.URLTestHistory{Time: at, Status: adapter.URLTestStatusUnavailable}
+	success := adapter.URLTestHistory{Time: at.Add(time.Second), Delay: 30}
+	recordProfileProbe(t, balancer, "fast", timeout)
+	recordProfileProbe(t, balancer, "fast", success)
+	eligibility := history.SelectionEligibility()
+	balancer.RecordURLTestProfileProbe(eligibility.Generation, eligibility.Revision, "fast", &success)
+	balancer.RecordURLTestProfileProbe(eligibility.Generation, eligibility.Revision, "fast", &timeout)
+	recordProfileProbe(t, balancer, "stable", adapter.URLTestHistory{Time: at, Delay: 80})
+	require.Same(t, stable, balancer.Selected(N.NetworkTCP))
+	require.Same(t, stable, balancer.Selected(N.NetworkUDP))
+
+	success.Time = at.Add(2 * time.Second)
+	recordProfileProbe(t, balancer, "fast", success)
+	require.Same(t, fast, balancer.Selected(N.NetworkTCP))
+
+	recordProfileProbe(t, balancer, "fast", adapter.URLTestHistory{
+		Time: at.Add(3 * time.Second), Status: adapter.URLTestStatusUnavailable,
+	})
+	require.Same(t, stable, balancer.Selected(N.NetworkTCP))
+	history.ResetNetwork()
+	success.Time = at.Add(4 * time.Second)
+	recordProfileProbe(t, balancer, "fast", success)
+	require.Same(t, fast, balancer.Selected(N.NetworkTCP))
+}
+
 func TestProfileBalancerLeastLoadUsesProviderCosts(t *testing.T) {
 	fast := &profileTestOutbound{tag: "vless-1", networks: []string{N.NetworkTCP}}
 	preferred := &profileTestOutbound{tag: "vless-2", networks: []string{N.NetworkTCP}}
@@ -291,7 +329,7 @@ func TestProfileBalancerLeastLoadCachedRanking(t *testing.T) {
 	require.Same(t, b, balancer.Selected(N.NetworkTCP))
 	history.ResetNetwork()
 	require.Same(t, a, balancer.Selected(N.NetworkTCP))
-	require.Empty(t, balancer.observations)
+	require.Nil(t, balancer.probe.LoadURLTestHistoryForGeneration("b", history.Generation()))
 }
 
 func TestProfileBalancerCachedSelectionTracksSelectorTransport(t *testing.T) {

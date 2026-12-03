@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/common/probe"
 	M "github.com/sagernet/sing/common/metadata"
@@ -77,9 +78,26 @@ func TestURLTestRetriesBoundCompatibilityCandidateAndCommitsOnSuccess(t *testing
 	dialer := &retryTestDialer{controller: controller}
 	delay, err := URLTest(context.Background(), "http://example.com/generate_204", dialer)
 	require.NoError(t, err)
+	require.Positive(t, delay)
 	require.LessOrEqual(t, delay, uint16(1000))
 	require.Equal(t, int32(2), dialer.dialCalls.Load())
 	require.Equal(t, int32(1), controller.nextCalls.Load())
 	require.Equal(t, int32(1), controller.successCalls.Load())
 	require.Zero(t, controller.failureCalls.Load())
+}
+
+func TestMeasuredDelayReservesZeroAndSaturates(t *testing.T) {
+	for _, sample := range []struct {
+		elapsed time.Duration
+		delay   uint16
+	}{
+		{0, 1},
+		{time.Nanosecond, 1},
+		{999 * time.Microsecond, 1},
+		{2 * time.Millisecond, 2},
+		{65_535 * time.Millisecond, 65_535},
+		{time.Minute + 6*time.Second, 65_535},
+	} {
+		require.Equal(t, sample.delay, measuredDelay(sample.elapsed), "elapsed %s", sample.elapsed)
+	}
 }

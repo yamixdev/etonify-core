@@ -1,5 +1,13 @@
 ## Etonify Core 1.15 alpha test base
 
+### 1.15.0-alpha.10-etonify.17
+
+- Support Xray FinalMask TCP fragmentation on compatible outbounds.
+- Send latency invalidations in full, compact, and incremental group snapshots.
+- Record every distinct leastLoad probe in its rolling window, including timeouts between selections.
+- Report successful sub-millisecond URL tests as 1 ms.
+- Cover real-IP matching before Fake IP fallback in DNS regression tests.
+
 ### 1.15.0-alpha.10-etonify.14
 
 - Pause adaptive status sampling when Android has no visible traffic display.

@@ -780,7 +780,7 @@ func (s *StartedService) readGroups() *Groups {
 				continue
 			}
 
-			item := groupSnapshotItem(itemTag, itemOutbound.Type(), historyStorage.LoadCurrentURLTestHistory(group.RealTag(itemOutbound, N.NetworkTCP)))
+			item := groupSnapshotItem(itemTag, itemOutbound.Type(), historyStorage.LoadCurrentURLTestSnapshot(group.RealTag(itemOutbound, N.NetworkTCP)))
 			itemsByTag[itemTag] = item
 			g.Items = append(g.Items, item)
 		}
@@ -816,7 +816,7 @@ func (s *StartedService) readCompactGroups() *Groups {
 		}
 		entry.Selected = node.Tag()
 		if _, nested := node.(adapter.OutboundGroup); !nested {
-			history := instance.urlTestHistoryStorage.LoadCurrentURLTestHistory(node.Tag())
+			history := instance.urlTestHistoryStorage.LoadCurrentURLTestSnapshot(node.Tag())
 			entry.Items = []*GroupItem{groupSnapshotItem(node.Tag(), node.Type(), history)}
 		}
 	}
@@ -826,7 +826,9 @@ func (s *StartedService) readCompactGroups() *Groups {
 func groupSnapshotItem(tag, kind string, history *adapter.URLTestHistory) *GroupItem {
 	item := &GroupItem{Tag: tag, Type: kind}
 	if history != nil {
-		item.UrlTestTime = history.Time.Unix()
+		if !history.Time.IsZero() {
+			item.UrlTestTime = history.Time.Unix()
+		}
 		item.UrlTestDelay = int32(history.Delay)
 		item.UrlTestStatus = adapter.URLTestHistoryStatus(history)
 		item.UrlTestError = history.Error

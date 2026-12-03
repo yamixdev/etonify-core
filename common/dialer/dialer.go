@@ -98,6 +98,12 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 			time.Duration(dialOptions.FallbackDelay),
 		)
 	}
+	if dialOptions.XrayFragment != nil {
+		dialer, err = newXrayFragmentDialer(dialer, dialOptions.XrayFragment)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return dialer, nil
 }
 

@@ -78,8 +78,17 @@ type DialerOptionsWrapper interface {
 }
 
 type DialerOptions struct {
-	Detour string `json:"detour,omitempty" reference:"outbound"`
+	Detour       string               `json:"detour,omitempty" reference:"outbound"`
+	XrayFragment *XrayFragmentOptions `json:"xray_fragment,omitempty"`
 	AbstractDialerOptions
+}
+
+type XrayFragmentOptions struct {
+	TLSHello    bool    `json:"tls_hello,omitempty"`
+	PacketRange []int   `json:"packet_range,omitempty"`
+	Lengths     [][]int `json:"lengths"`
+	Delays      [][]int `json:"delays,omitempty"`
+	MaxSplit    []int   `json:"max_split,omitempty"`
 }
 
 type AbstractDialerOptions struct {

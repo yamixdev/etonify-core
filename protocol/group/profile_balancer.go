@@ -56,7 +56,6 @@ type ProfileBalancer struct {
 	mu           sync.Mutex
 	next         uint64
 	generation   uint64
-	observations map[string]*profileObservations
 	dialedTCP    adapter.Outbound
 	dialedUDP    adapter.Outbound
 	lastTCP      adapter.Outbound
@@ -66,7 +65,6 @@ type ProfileBalancer struct {
 }
 
 type profileObservations struct {
-	time        time.Time
 	delays      []uint16
 	next        int
 	delay       float64
@@ -76,6 +74,7 @@ type profileObservations struct {
 
 type profileProbeHistory struct {
 	published *urltest.HistoryStorage
+	sampling  int
 	mu        sync.RWMutex
 	items     map[string]profileProbeMeasurement
 	revision  uint64
@@ -84,6 +83,7 @@ type profileProbeHistory struct {
 type profileProbeMeasurement struct {
 	generation uint64
 	result     adapter.URLTestHistory
+	window     *profileObservations
 }
 
 func (p *profileProbeHistory) LoadURLTestHistoryForGeneration(tag string, generation uint64) *adapter.URLTestHistory {
@@ -114,14 +114,28 @@ func (p *profileProbeHistory) storeMeasurement(generation, revision uint64, tag 
 		return
 	}
 	item, exists := p.items[tag]
-	if exists && item.generation == generation && item.result.Time.After(history.Time) {
+	sameGeneration := exists && item.generation == generation
+	if sameGeneration && item.result.Time.After(history.Time) {
 		return
 	}
-	p.items[tag] = profileProbeMeasurement{generation: generation, result: *history}
-	if !exists || item.generation != generation || !item.result.Time.Equal(history.Time) ||
-		item.result.Delay != history.Delay || adapter.URLTestHistoryStatus(&item.result) != adapter.URLTestHistoryStatus(history) {
+	if !sameGeneration && item.window != nil {
+		*item.window = profileObservations{delays: item.window.delays[:0]}
+	}
+	status := adapter.URLTestHistoryStatus(history)
+	if !sameGeneration || !item.result.Time.Equal(history.Time) ||
+		item.result.Delay != history.Delay || adapter.URLTestHistoryStatus(&item.result) != status {
+		// Record distinct probes as they arrive. A failure followed by a
+		// success still contributes to the same rolling window.
+		if p.sampling > 0 && (status == adapter.URLTestStatusAvailable || status == adapter.URLTestStatusUnavailable) {
+			if item.window == nil {
+				item.window = &profileObservations{}
+			}
+			item.window.record(history.Delay, p.sampling)
+		}
 		p.revision++
 	}
+	item.generation, item.result = generation, *history
+	p.items[tag] = item
 }
 
 func NewProfileBalancer(ctx context.Context, _ adapter.Router, logger log.ContextLogger, tag string, options option.ProfileBalancerOutboundOptions) (adapter.Outbound, error) {
@@ -174,16 +188,19 @@ func NewProfileBalancer(ctx context.Context, _ adapter.Router, logger log.Contex
 	}
 	options.Outbounds = primary
 	history := service.PtrFromContext[urltest.HistoryStorage](ctx)
+	probeHistory := &profileProbeHistory{published: history, items: make(map[string]profileProbeMeasurement)}
+	if options.Strategy == "leastload" {
+		probeHistory.sampling = options.Sampling
+	}
 	return &ProfileBalancer{
-		Adapter:      outbound.NewAdapter(C.TypeProfileBalancer, tag, []string{N.NetworkTCP, N.NetworkUDP}, dependencies),
-		ctx:          ctx,
-		manager:      service.FromContext[adapter.OutboundManager](ctx),
-		logger:       logger,
-		history:      history,
-		probe:        &profileProbeHistory{published: history, items: make(map[string]profileProbeMeasurement)},
-		options:      options,
-		costFactors:  profileCostFactors(options),
-		observations: make(map[string]*profileObservations),
+		Adapter:     outbound.NewAdapter(C.TypeProfileBalancer, tag, []string{N.NetworkTCP, N.NetworkUDP}, dependencies),
+		ctx:         ctx,
+		manager:     service.FromContext[adapter.OutboundManager](ctx),
+		logger:      logger,
+		history:     history,
+		probe:       probeHistory,
+		options:     options,
+		costFactors: profileCostFactors(options),
 	}, nil
 }
 
@@ -426,7 +443,6 @@ func (b *ProfileBalancer) updateSelection(selection *profileSelection, network s
 	defer b.probe.mu.RUnlock()
 	eligibility := b.history.SelectionEligibility()
 	if eligibility.Generation != b.generation {
-		clear(b.observations)
 		b.dialedTCP, b.dialedUDP = nil, nil
 		b.generation = eligibility.Generation
 	}
@@ -462,7 +478,8 @@ func (b *ProfileBalancer) buildSelection(selection *profileSelection, network st
 			continue
 		}
 		var history *adapter.URLTestHistory
-		if item, ok := b.probe.items[tag]; ok && item.generation == eligibility.Generation {
+		item, ok := b.probe.items[tag]
+		if ok && item.generation == eligibility.Generation {
 			history = &item.result
 		}
 		switch adapter.URLTestHistoryStatus(history) {
@@ -471,10 +488,6 @@ func (b *ProfileBalancer) buildSelection(selection *profileSelection, network st
 				selection.pool = append(selection.pool, candidate)
 			} else if firstUnseen == nil {
 				firstUnseen = candidate
-			}
-		case adapter.URLTestStatusUnavailable:
-			if strategy == "leastload" {
-				b.observe(tag, history)
 			}
 		case adapter.URLTestStatusAvailable:
 			if usePool {
@@ -489,10 +502,9 @@ func (b *ProfileBalancer) buildSelection(selection *profileSelection, network st
 				continue
 			}
 			if strategy == "leastload" {
-				var failureRate float64
-				result.delay, result.jitter, failureRate = b.observe(tag, history)
+				result.delay, result.jitter = item.window.delay, item.window.jitter
 				if b.options.MaxRTT > 0 && time.Duration(history.Delay)*time.Millisecond >= time.Duration(b.options.MaxRTT) ||
-					b.options.Tolerance > 0 && failureRate > b.options.Tolerance {
+					b.options.Tolerance > 0 && item.window.failureRate > b.options.Tolerance {
 					continue
 				}
 				if factor, loaded := b.costFactors[tag]; loaded {
@@ -522,24 +534,15 @@ func (b *ProfileBalancer) buildSelection(selection *profileSelection, network st
 	}
 }
 
-func (b *ProfileBalancer) observe(tag string, result *adapter.URLTestHistory) (delay, jitter, failures float64) {
-	window := b.observations[tag]
-	if window == nil {
-		window = &profileObservations{}
-		b.observations[tag] = window
-	}
-	if len(window.delays) > 0 && result.Time.Equal(window.time) {
-		return window.delay, window.jitter, window.failureRate
-	}
-	if len(window.delays) < b.options.Sampling {
-		window.delays = append(window.delays, result.Delay)
+func (window *profileObservations) record(delayMillis uint16, capacity int) {
+	if len(window.delays) < capacity {
+		window.delays = append(window.delays, delayMillis)
 	} else {
-		window.delays[window.next] = result.Delay
+		window.delays[window.next] = delayMillis
 		window.next = (window.next + 1) % len(window.delays)
 	}
-	window.time = result.Time
 	var samples, failed int
-	var variance float64
+	var delay, jitter, variance float64
 	for _, value := range window.delays {
 		if value == 0 {
 			failed++
@@ -557,7 +560,6 @@ func (b *ProfileBalancer) observe(tag string, result *adapter.URLTestHistory) (d
 	}
 	window.delay, window.jitter = delay, jitter
 	window.failureRate = float64(failed) / float64(len(window.delays))
-	return delay, jitter, window.failureRate
 }
 
 func (b *ProfileBalancer) rankLeastLoad(observed []profileCandidate) []adapter.Outbound {
