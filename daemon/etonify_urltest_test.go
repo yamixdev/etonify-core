@@ -312,15 +312,26 @@ func TestURLTestSelectionUpdaterRefreshesFirstResultAndCoalescesRest(t *testing.
 	updater := newURLTestSelectionUpdater(40*time.Millisecond, func() {
 		refreshCount.Add(1)
 	})
-	updater.onResult()
+	updater.onResult(true)
 	require.Equal(t, int32(1), refreshCount.Load(), "first completed probe must update routing immediately")
 	for range 20 {
-		updater.onResult()
+		updater.onResult(true)
 	}
 	require.Equal(t, int32(1), refreshCount.Load(), "rapid results must not each rescan the group")
 	require.Eventually(t, func() bool { return refreshCount.Load() == 2 }, time.Second, 5*time.Millisecond)
 	updater.finish()
 	require.Equal(t, int32(3), refreshCount.Load(), "final selection must see the entire queue")
+}
+
+func TestURLTestFirstSuccessUpdatesImmediatelyAfterFailure(t *testing.T) {
+	var refreshCount int
+	updater := newURLTestSelectionUpdater(time.Minute, func() { refreshCount++ })
+	updater.onResult(false)
+	updater.onResult(true)
+	require.Equal(t, 2, refreshCount)
+	updater.onResult(true)
+	require.Equal(t, 2, refreshCount)
+	updater.finish()
 }
 
 func TestURLTestSessionRefreshesSelectionBeforeQueueDrains(t *testing.T) {

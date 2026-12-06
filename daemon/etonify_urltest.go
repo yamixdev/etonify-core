@@ -540,8 +540,12 @@ func (s *StartedService) runURLTestSessionWithProbe(ctx context.Context, session
 	defer stopEligibility()
 	defer session.cancel()
 	defer s.finishURLTestSession(sessionKey, session)
-	selectionUpdater := newURLTestSelectionUpdater(1500*time.Millisecond, func() {
-		if ctx.Err() == nil &&
+	refreshInterval := 350 * time.Millisecond
+	if groupTag == "select" {
+		refreshInterval = 1500 * time.Millisecond
+	}
+	selectionUpdater := newURLTestSelectionUpdater(refreshInterval, func() {
+		if eligibilityContext.Err() == nil && !errors.Is(ctx.Err(), context.Canceled) &&
 			session.networkGeneration == session.instance.urlTestHistoryStorage.Generation() &&
 			s.isCurrentURLTestSession(sessionKey, session) {
 			refreshURLTestGroupSelections(session.instance.outboundManager, groupTag)
@@ -549,7 +553,7 @@ func (s *StartedService) runURLTestSessionWithProbe(ctx context.Context, session
 	})
 
 	var profileProbes map[string][]urlTestProfileProbe
-	if session.full && options.mode == urlTestModeManual {
+	if session.full {
 		profileProbes = activeURLTestProfileProbes(session.instance.outboundManager, groupTag)
 	}
 	probe := func(probeContext context.Context, target urlTestTarget) (uint16, error) {
@@ -606,7 +610,7 @@ func (s *StartedService) runURLTestSessionWithProbe(ctx context.Context, session
 			s.emitURLTestResult(session, target.tag, history)
 			session.recordResult(err == nil)
 			s.emitURLTestSession(session, "running", "")
-			selectionUpdater.onResult()
+			selectionUpdater.onResult(err == nil)
 		}
 	})
 	selectionUpdater.finish()

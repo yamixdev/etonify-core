@@ -174,12 +174,24 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 			config.host = serverAddr.AddrString()
 		}
 	}
-	if tlsConfig != nil && len(tlsConfig.NextProtos()) == 0 {
-		tlsConfig.SetNextProtos([]string{http2.NextProtoTLS})
+	_, isReality := tlsConfig.(interface{ IsReality() bool })
+	useHTTP2 := tlsConfig != nil
+	if tlsConfig != nil {
+		protocols := tlsConfig.NextProtos()
+		if !isReality && len(protocols) == 1 {
+			switch protocols[0] {
+			case "http/1.1":
+				useHTTP2 = false
+			case "h3":
+				return nil, E.New("xhttp: HTTP/3 is unsupported")
+			}
+		}
+		if len(protocols) == 0 {
+			tlsConfig.SetNextProtos([]string{http2.NextProtoTLS})
+		}
 	}
 
 	lifecycleContext, lifecycleCancel := context.WithCancel(ctx)
-	_, isReality := tlsConfig.(interface{ IsReality() bool })
 	return &Client{
 		dialer:           dialer,
 		serverAddr:       serverAddr,
@@ -187,7 +199,7 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		config:           config,
 		options:          options,
 		requestURL:       requestURL,
-		http2:            tlsConfig != nil,
+		http2:            useHTTP2,
 		reality:          isReality,
 		lifecycleContext: lifecycleContext,
 		lifecycleCancel:  lifecycleCancel,
@@ -198,7 +210,7 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 
 func (c *Client) createHTTPClient() *http.Client {
 	var transport http.RoundTripper
-	if c.tlsConfig != nil {
+	if c.http2 {
 		tlsDialer := tls.NewDialer(c.dialer, c.tlsConfig)
 		transport = &http2.Transport{
 			DialTLSContext: func(ctx context.Context, network, addr string, config *tls.STDConfig) (net.Conn, error) {
@@ -208,13 +220,20 @@ func (c *Client) createHTTPClient() *http.Client {
 			ReadIdleTimeout: c.http2ReadIdleTimeout(),
 		}
 	} else {
-		transport = &http.Transport{
+		http1 := &http.Transport{
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				return c.dialer.DialContext(ctx, network, M.ParseSocksaddr(addr))
 			},
 			IdleConnTimeout:   defaultHTTPIdle,
 			DisableKeepAlives: true,
 		}
+		if c.tlsConfig != nil {
+			tlsDialer := tls.NewDialer(c.dialer, c.tlsConfig)
+			http1.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return tlsDialer.DialTLSContext(ctx, M.ParseSocksaddr(addr))
+			}
+		}
+		transport = http1
 	}
 	return &http.Client{
 		Transport: transport,

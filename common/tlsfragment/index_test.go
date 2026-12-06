@@ -1,7 +1,11 @@
 package tf_test
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
 	"encoding/hex"
+	"net"
 	"testing"
 
 	"github.com/sagernet/sing-box/common/tlsfragment"
@@ -17,4 +21,43 @@ func TestIndexTLSServerName(t *testing.T) {
 	require.NotNil(t, serverName)
 	require.Equal(t, serverName.ServerName, string(payload[serverName.Index:serverName.Index+serverName.Length]))
 	require.Equal(t, "github.com", serverName.ServerName)
+
+	t.Run("record fragmentation on second ClientHello after compatibility CCS", func(t *testing.T) {
+		recorded := &recordingConn{}
+		conn := tf.NewConn(recorded, context.Background(), false, true, 0)
+		_, err := conn.Write(payload)
+		require.NoError(t, err)
+		require.False(t, conn.WriterReplaceable())
+		recorded.output.Reset()
+		ccs := []byte{20, 3, 3, 0, 1, 1}
+		n, err := conn.Write(append(bytes.Clone(ccs), payload...))
+		require.NoError(t, err)
+		require.Equal(t, len(ccs)+len(payload), n)
+		require.True(t, conn.WriterReplaceable())
+		wire := recorded.output.Bytes()
+		require.True(t, bytes.HasPrefix(wire, ccs))
+		wire = wire[len(ccs):]
+		var clientHello []byte
+		var records int
+		for len(wire) > 0 {
+			require.GreaterOrEqual(t, len(wire), 5)
+			require.Equal(t, byte(22), wire[0])
+			end := 5 + int(binary.BigEndian.Uint16(wire[3:5]))
+			require.LessOrEqual(t, end, len(wire))
+			clientHello = append(clientHello, wire[5:end]...)
+			wire = wire[end:]
+			records++
+		}
+		require.Greater(t, records, 1)
+		require.Equal(t, payload[5:], clientHello)
+	})
+}
+
+type recordingConn struct {
+	net.Conn
+	output bytes.Buffer
+}
+
+func (c *recordingConn) Write(data []byte) (int, error) {
+	return c.output.Write(data)
 }

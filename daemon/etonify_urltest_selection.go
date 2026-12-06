@@ -13,6 +13,7 @@ type urlTestSelectionUpdater struct {
 	interval      time.Duration
 	refresh       func()
 	lastRefresh   time.Time
+	hasSuccess    bool
 	timer         *time.Timer
 	closed        bool
 }
@@ -21,14 +22,16 @@ func newURLTestSelectionUpdater(interval time.Duration, refresh func()) *urlTest
 	return &urlTestSelectionUpdater{interval: interval, refresh: refresh}
 }
 
-func (u *urlTestSelectionUpdater) onResult() {
+func (u *urlTestSelectionUpdater) onResult(available bool) {
 	u.access.Lock()
 	if u.closed {
 		u.access.Unlock()
 		return
 	}
 	now := time.Now()
-	if u.lastRefresh.IsZero() || !now.Before(u.lastRefresh.Add(u.interval)) {
+	firstSuccess := available && !u.hasSuccess
+	u.hasSuccess = u.hasSuccess || available
+	if firstSuccess || u.lastRefresh.IsZero() || !now.Before(u.lastRefresh.Add(u.interval)) {
 		u.lastRefresh = now
 		u.access.Unlock()
 		u.refreshIfOpen()
@@ -43,6 +46,11 @@ func (u *urlTestSelectionUpdater) onResult() {
 func (u *urlTestSelectionUpdater) onTimer() {
 	u.access.Lock()
 	if u.closed {
+		u.access.Unlock()
+		return
+	}
+	if remaining := time.Until(u.lastRefresh.Add(u.interval)); remaining > 0 {
+		u.timer = time.AfterFunc(remaining, u.onTimer)
 		u.access.Unlock()
 		return
 	}

@@ -102,6 +102,26 @@ func TestURLTestSelectionKeepsHealthyOutboundWithinTolerance(t *testing.T) {
 	require.Same(t, selected, outbound)
 }
 
+func TestURLTestSelectionUsesToleranceOnlyForHealthyCurrentOutbound(t *testing.T) {
+	failed := &urlTestSelectionOutbound{tag: "failed"}
+	slow := &urlTestSelectionOutbound{tag: "slow"}
+	fast := &urlTestSelectionOutbound{tag: "fast"}
+	history := U.NewHistoryStorage()
+	now := time.Now()
+	history.StoreURLTestHistory(failed.Tag(), &adapter.URLTestHistory{Time: now, Status: adapter.URLTestStatusUnavailable})
+	history.StoreURLTestHistory(slow.Tag(), &adapter.URLTestHistory{Time: now, Delay: 100})
+	history.StoreURLTestHistory(fast.Tag(), &adapter.URLTestHistory{Time: now, Delay: 70})
+	group := &URLTestGroup{
+		outbounds:           []adapter.Outbound{failed, slow, fast},
+		history:             history,
+		tolerance:           50,
+		selectedOutboundTCP: failed,
+	}
+	selected, available := group.Select(N.NetworkTCP)
+	require.True(t, available)
+	require.Same(t, fast, selected)
+}
+
 func TestURLTestSelectionUsesStaleFallbackUntilFreshNetworkResult(t *testing.T) {
 	t.Parallel()
 

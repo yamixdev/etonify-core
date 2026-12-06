@@ -379,12 +379,24 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 		return outbound, true
 	}
 
+	// Probe URLs can fail independently of ordinary traffic. If there is no
+	// usable measurement or untested candidate, retain the current route.
+	var fallback adapter.Outbound
+	if selected != nil && common.Contains(selected.Network(), network) && g.eligible(selected, network) {
+		fallback = selected
+	}
 	for _, detour := range g.outbounds {
-		if common.Contains(detour.Network(), network) && g.eligible(detour, network) {
+		if !common.Contains(detour.Network(), network) || !g.eligible(detour, network) {
+			continue
+		}
+		if g.history.LoadURLTestHistoryForGeneration(RealTag(detour, network), generation) == nil {
 			return detour, false
 		}
+		if fallback == nil {
+			fallback = detour
+		}
 	}
-	return nil, false
+	return fallback, false
 }
 
 func (g *URLTestGroup) selectByHistory(
@@ -392,12 +404,12 @@ func (g *URLTestGroup) selectByHistory(
 	selected adapter.Outbound,
 	loadHistory func(string) *adapter.URLTestHistory,
 ) adapter.Outbound {
+	var selectedDelay uint16
 	var minDelay uint16
 	var minOutbound adapter.Outbound
 	if selected != nil && g.eligible(selected, network) {
 		if history := loadHistory(RealTag(selected, network)); adapter.URLTestHistoryIsAvailable(history) {
-			minOutbound = selected
-			minDelay = history.Delay
+			selectedDelay = history.Delay
 		}
 	}
 	for _, detour := range g.outbounds {
@@ -408,10 +420,13 @@ func (g *URLTestGroup) selectByHistory(
 		if !adapter.URLTestHistoryIsAvailable(history) {
 			continue
 		}
-		if minDelay == 0 || minDelay > history.Delay+g.tolerance {
+		if minDelay == 0 || minDelay > history.Delay {
 			minDelay = history.Delay
 			minOutbound = detour
 		}
+	}
+	if selectedDelay != 0 && uint32(selectedDelay) <= uint32(minDelay)+uint32(g.tolerance) {
+		return selected
 	}
 	return minOutbound
 }

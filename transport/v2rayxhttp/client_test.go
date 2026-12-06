@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/common/probe"
+	"github.com/sagernet/sing-box/common/tls"
 	U "github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -644,6 +646,32 @@ func TestXmuxCloseAllReleasesEveryTransportOnce(t *testing.T) {
 		lease.release()
 	}
 	require.Equal(t, int32(4), closed.Load())
+}
+
+func TestXHTTPRespectsExplicitHTTP1ALPN(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	addr := M.ParseSocksaddr(server.Listener.Addr().String())
+	tlsConfig, err := tls.NewSTDClient(ctx, log.NewNOPFactory().Logger(), addr.AddrString(), option.OutboundTLSOptions{
+		Enabled: true, Insecure: true, ALPN: []string{"http/1.1"},
+	})
+	require.NoError(t, err)
+	client, err := NewClient(ctx, N.SystemDialer, addr, option.V2RayXHTTPOptions{}, tlsConfig)
+	require.NoError(t, err)
+	defer client.Close()
+	httpClient := client.createHTTPClient()
+	defer httpClient.CloseIdleConnections()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+	require.NoError(t, err)
+	response, err := httpClient.Do(request)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	require.Equal(t, "HTTP/1.1", response.Proto)
+	require.Equal(t, http.StatusNoContent, response.StatusCode)
 }
 
 func TestPacketUpRoundTripAndClientClose(t *testing.T) {
