@@ -554,7 +554,13 @@ func (s *StartedService) runURLTestSessionWithProbe(ctx context.Context, session
 
 	var profileProbes map[string][]urlTestProfileProbe
 	if session.full {
-		profileProbes = activeURLTestProfileProbes(session.instance.outboundManager, groupTag)
+		root, _ := session.instance.outboundManager.Outbound(groupTag)
+		_, isProfileBalancer := root.(adapter.URLTestProfileObserver)
+		// A scan of the selected balancer uses the provider probe so its results
+		// can update routing. Global background scans use the diagnostic URL.
+		if options.mode == urlTestModeManual || isProfileBalancer {
+			profileProbes = activeURLTestProfileProbes(session.instance.outboundManager, groupTag)
+		}
 	}
 	probe := func(probeContext context.Context, target urlTestTarget) (uint16, error) {
 		if ctx.Err() != nil || session.instance.urlTestHistoryStorage.IsExcluded(target.tag) || session.networkGeneration != session.instance.urlTestHistoryStorage.Generation() {

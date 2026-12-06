@@ -119,14 +119,13 @@ func TestURLTestAutoModeFallsBackAndCachesSuccessfulCandidate(t *testing.T) {
 	var packetRequests atomic.Int32
 	var streamRequests atomic.Int32
 	streamStarted := make(chan struct{}, 2)
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+	client := newHTTP2TestClient(t, "auto", http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.Method {
 		case http.MethodGet:
 			packetRequests.Add(1)
 			writer.WriteHeader(http.StatusConflict)
 		case http.MethodPost:
 			streamRequests.Add(1)
-			_ = http.NewResponseController(writer).EnableFullDuplex()
 			writer.WriteHeader(http.StatusOK)
 			writer.(http.Flusher).Flush()
 			streamStarted <- struct{}{}
@@ -134,10 +133,6 @@ func TestURLTestAutoModeFallsBackAndCachesSuccessfulCandidate(t *testing.T) {
 			writer.WriteHeader(http.StatusMethodNotAllowed)
 		}
 	}))
-	defer server.Close()
-
-	client := newPlainTestClient(t, server.URL, option.V2RayXHTTPOptions{Mode: "auto"})
-	client.http2 = true
 	probeSession := probe.NewURLTestSession()
 	probeContext := probe.WithURLTest(context.Background(), probeSession)
 	conn, err := client.DialContext(probeContext)
@@ -179,14 +174,13 @@ func TestURLTestRetriesCompleteXHTTPProbeBeforeCachingMode(t *testing.T) {
 
 	var packetRequests atomic.Int32
 	var streamRequests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+	client := newHTTP2TestClient(t, "auto", http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.Method {
 		case http.MethodGet:
 			packetRequests.Add(1)
 			writer.WriteHeader(http.StatusConflict)
 		case http.MethodPost:
 			streamRequests.Add(1)
-			_ = http.NewResponseController(writer).EnableFullDuplex()
 			writer.WriteHeader(http.StatusOK)
 			writer.(http.Flusher).Flush()
 			tunneledRequest, err := http.ReadRequest(bufio.NewReader(request.Body))
@@ -200,10 +194,6 @@ func TestURLTestRetriesCompleteXHTTPProbeBeforeCachingMode(t *testing.T) {
 			writer.WriteHeader(http.StatusMethodNotAllowed)
 		}
 	}))
-	defer server.Close()
-
-	client := newPlainTestClient(t, server.URL, option.V2RayXHTTPOptions{Mode: "auto"})
-	client.http2 = true
 	delay, err := U.URLTest(
 		context.Background(),
 		"http://example.com/generate_204",
@@ -225,16 +215,12 @@ func TestAutoModeFallbackIsLimitedToURLTest(t *testing.T) {
 	t.Parallel()
 
 	var streamRequests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+	client := newHTTP2TestClient(t, "auto", http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method == http.MethodPost {
 			streamRequests.Add(1)
 		}
 		writer.WriteHeader(http.StatusConflict)
 	}))
-	defer server.Close()
-
-	client := newPlainTestClient(t, server.URL, option.V2RayXHTTPOptions{Mode: "auto"})
-	client.http2 = true
 	conn, err := client.DialContext(context.Background())
 	require.Nil(t, conn)
 	require.Error(t, err)
@@ -246,16 +232,12 @@ func TestExplicitModeNeverFallsBackDuringURLTest(t *testing.T) {
 	t.Parallel()
 
 	var streamRequests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+	client := newHTTP2TestClient(t, "packet-up", http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method == http.MethodPost {
 			streamRequests.Add(1)
 		}
 		writer.WriteHeader(http.StatusConflict)
 	}))
-	defer server.Close()
-
-	client := newPlainTestClient(t, server.URL, option.V2RayXHTTPOptions{Mode: "packet-up"})
-	client.http2 = true
 	probeSession := probe.NewURLTestSession()
 	conn, err := client.DialContext(probe.WithURLTest(context.Background(), probeSession))
 	require.Nil(t, conn)
@@ -268,20 +250,15 @@ func TestAutoModeCacheIsInvalidatedByReset(t *testing.T) {
 	t.Parallel()
 
 	var packetRequests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+	client := newHTTP2TestClient(t, "auto", http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method == http.MethodGet {
 			packetRequests.Add(1)
 			writer.WriteHeader(http.StatusConflict)
 			return
 		}
-		_ = http.NewResponseController(writer).EnableFullDuplex()
 		writer.WriteHeader(http.StatusOK)
 		writer.(http.Flusher).Flush()
 	}))
-	defer server.Close()
-
-	client := newPlainTestClient(t, server.URL, option.V2RayXHTTPOptions{Mode: "auto"})
-	client.http2 = true
 	probeSession := probe.NewURLTestSession()
 	probeContext := probe.WithURLTest(context.Background(), probeSession)
 	conn, err := client.DialContext(probeContext)
@@ -307,25 +284,25 @@ func TestConcurrentURLTestsShareAutoModeDiscovery(t *testing.T) {
 	var packetRequests atomic.Int32
 	packetStarted := make(chan struct{})
 	releasePacket := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+	client := newHTTP2TestClient(t, "auto", http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method == http.MethodGet {
 			if packetRequests.Add(1) == 1 {
 				close(packetStarted)
 			}
-			<-releasePacket
+			select {
+			case <-releasePacket:
+			case <-request.Context().Done():
+				return
+			}
 			writer.WriteHeader(http.StatusConflict)
 			return
 		}
-		_ = http.NewResponseController(writer).EnableFullDuplex()
 		writer.WriteHeader(http.StatusOK)
 		writer.(http.Flusher).Flush()
 	}))
-	defer server.Close()
-
-	client := newPlainTestClient(t, server.URL, option.V2RayXHTTPOptions{Mode: "auto"})
-	client.http2 = true
 	ownerSession := probe.NewURLTestSession()
-	ownerContext := probe.WithURLTest(context.Background(), ownerSession)
+	ownerContext, cancelOwner := context.WithTimeout(probe.WithURLTest(context.Background(), ownerSession), 5*time.Second)
+	defer cancelOwner()
 	followerSession := probe.NewURLTestSession()
 	followerContext, cancelFollower := context.WithTimeout(
 		probe.WithURLTest(context.Background(), followerSession),
@@ -342,7 +319,16 @@ func TestConcurrentURLTestsShareAutoModeDiscovery(t *testing.T) {
 		conn, err := client.DialContext(ownerContext)
 		ownerResult <- dialResult{conn: conn, err: err}
 	}()
-	<-packetStarted
+	select {
+	case <-packetStarted:
+	case result := <-ownerResult:
+		if result.conn != nil {
+			_ = result.conn.Close()
+		}
+		t.Fatalf("first probe completed before starting the packet request: %v", result.err)
+	case <-ownerContext.Done():
+		t.Fatal("first probe did not start the packet request")
+	}
 	followerResult := make(chan dialResult, 1)
 	go func() {
 		conn, err := client.DialContext(followerContext)
@@ -523,6 +509,25 @@ func TestCallerCancellationAfterDialDoesNotCancelSession(t *testing.T) {
 	require.Equal(t, payload, string(received))
 	require.NoError(t, conn.Close())
 	require.NoError(t, client.Close())
+}
+
+func newHTTP2TestClient(t *testing.T, mode string, handler http.Handler) *Client {
+	t.Helper()
+	server := httptest.NewUnstartedServer(handler)
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	ctx := context.Background()
+	addr := M.ParseSocksaddr(server.Listener.Addr().String())
+	tlsConfig, err := tls.NewSTDClient(ctx, log.NewNOPFactory().Logger(), addr.AddrString(), option.OutboundTLSOptions{
+		Enabled: true, Insecure: true,
+	})
+	require.NoError(t, err)
+	client, err := NewClient(ctx, N.SystemDialer, addr, option.V2RayXHTTPOptions{Mode: mode}, tlsConfig)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	return client
 }
 
 func newPlainTestClient(t *testing.T, rawURL string, options option.V2RayXHTTPOptions) *Client {

@@ -389,9 +389,19 @@ func TestURLTestSessionRefreshesSelectionBeforeQueueDrains(t *testing.T) {
 	}
 }
 
-func TestManualURLTestUpdatesActiveProfileSelection(t *testing.T) {
-	for _, mode := range []string{urlTestModeManual, urlTestModeBackground, urlTestModeTargeted} {
-		t.Run(mode, func(t *testing.T) {
+func TestURLTestProfileSelection(t *testing.T) {
+	for _, testCase := range []struct {
+		name        string
+		mode        string
+		groupTag    string
+		useProvider bool
+	}{
+		{name: "manual", mode: urlTestModeManual, groupTag: "select", useProvider: true},
+		{name: "background", mode: urlTestModeBackground, groupTag: "select"},
+		{name: "background-profile-group", mode: urlTestModeBackground, groupTag: "active", useProvider: true},
+		{name: "targeted", mode: urlTestModeTargeted, groupTag: "select"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
 			const providerURL = "https://provider.example/check"
 			const diagnosticURL = "https://diagnostic.example/check"
 			base, cancel := context.WithCancel(context.Background())
@@ -426,17 +436,17 @@ func TestManualURLTestUpdatesActiveProfileSelection(t *testing.T) {
 			profile.RecordURLTestProfileProbe(history.Generation(), revision, "fast", &adapter.URLTestHistory{Delay: 150})
 			require.Equal(t, "slow", profile.Selected(N.NetworkTCP).Tag())
 
-			targets, err := collectConcreteURLTestTargets(manager, []string{"select"})
+			targets, err := collectConcreteURLTestTargets(manager, []string{testCase.groupTag})
 			require.NoError(t, err)
 			session := &urlTestSession{
 				instance: &Instance{ctx: ctx, outboundManager: manager, urlTestHistoryStorage: history},
 				cancel:   cancel, queue: newURLTestQueue(targets), networkGeneration: history.Generation(),
-				ctx: ctx, groupTag: "select", full: mode != urlTestModeTargeted, total: len(targets),
+				ctx: ctx, groupTag: testCase.groupTag, full: testCase.mode != urlTestModeTargeted, total: len(targets),
 			}
-			started := &StartedService{urlTestSessions: map[string]*urlTestSession{"select": session}}
+			started := &StartedService{urlTestSessions: map[string]*urlTestSession{testCase.groupTag: session}}
 			var links []string
-			started.runURLTestSessionWithProbe(ctx, "select", "select", session, targets,
-				urlTestSessionOptions{link: diagnosticURL, timeout: time.Second, concurrency: 1, mode: mode},
+			started.runURLTestSessionWithProbe(ctx, testCase.groupTag, testCase.groupTag, session, targets,
+				urlTestSessionOptions{link: diagnosticURL, timeout: time.Second, concurrency: 1, mode: testCase.mode},
 				func(_ context.Context, link string, outbound adapter.Outbound) (uint16, error) {
 					links = append(links, link)
 					if outbound.Tag() == "fast" {
@@ -446,7 +456,7 @@ func TestManualURLTestUpdatesActiveProfileSelection(t *testing.T) {
 				},
 			)
 			require.Equal(t, uint16(59), history.LoadCurrentURLTestHistory("fast").Delay)
-			if mode == urlTestModeManual {
+			if testCase.useProvider {
 				require.Equal(t, []string{providerURL, providerURL}, links)
 				require.Equal(t, "fast", profile.Selected(N.NetworkTCP).Tag())
 			} else {
