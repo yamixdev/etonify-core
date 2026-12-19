@@ -119,13 +119,18 @@ func TestEtonifyAndroidConfigCorpus(t *testing.T) {
 		"outbounds": selectable,
 		"default":   "vless-reality",
 	}}, outbounds...)
-	config := etonifyConfig(
-		[]any{etonifyTUNInbound("mixed"), etonifyMixedInbound()},
-		outbounds,
-	)
-	content, err := json.Marshal(config)
-	require.NoError(t, err)
-	require.NoError(t, CheckConfig(string(content)))
+	for _, stack := range []string{"", "system"} {
+		name := stack
+		if name == "" {
+			name = "native"
+		}
+		t.Run(name, func(t *testing.T) {
+			config := etonifyConfig([]any{etonifyTUNInbound(stack), etonifyMixedInbound()}, outbounds)
+			content, err := json.Marshal(config)
+			require.NoError(t, err)
+			require.NoError(t, CheckConfig(string(content)))
+		})
+	}
 }
 
 func etonifyTLS() map[string]any {

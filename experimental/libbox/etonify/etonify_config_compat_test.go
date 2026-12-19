@@ -142,15 +142,18 @@ func etonifyMixedInbound() map[string]any {
 }
 
 func etonifyTUNInbound(stack string) map[string]any {
-	return map[string]any{
+	inbound := map[string]any{
 		"type":         "tun",
 		"tag":          "tun-in",
 		"address":      []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"},
 		"mtu":          3400,
 		"auto_route":   true,
 		"strict_route": true,
-		"stack":        stack,
 	}
+	if stack != "" {
+		inbound["stack"] = stack
+	}
+	return inbound
 }
 
 func etonifyDNSPresetConfig() map[string]any {
