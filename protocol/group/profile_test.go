@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -462,4 +463,59 @@ func TestProfileBalancerRestartsProbesAfterIdle(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return balancer.Selected(N.NetworkTCP) == fallback
 	}, time.Second, 5*time.Millisecond)
+}
+
+func TestProfileProbeCadenceAndScreenSleep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		active := &profileTestOutbound{tag: "active", networks: []string{N.NetworkTCP}}
+		ctx, history := profileTestContext(active)
+		node, err := NewProfileBalancer(ctx, nil, log.NewNOPFactory().Logger(), "provider", option.ProfileBalancerOutboundOptions{
+			Outbounds: []string{"active"}, Strategy: "leastping", Interval: badoption.Duration(45 * time.Second),
+		})
+		require.NoError(t, err)
+		b := node.(*ProfileBalancer)
+		require.NoError(t, b.Start(adapter.StartStateStart, nil))
+		defer b.Close()
+		last := func() time.Time {
+			synctest.Wait()
+			entry := history.LoadCurrentURLTestHistory("active")
+			require.NotNil(t, entry)
+			return entry.Time
+		}
+		b.targetFor(N.NetworkTCP)
+		initial := last()
+		// A result completed one second into the first 45-second interval.
+		time.Sleep(time.Second)
+		recordProfileProbe(t, b, "active", adapter.URLTestHistory{Time: time.Now(), Delay: 15})
+		time.Sleep(44 * time.Second)
+		second := last()
+		require.True(t, second.After(initial.Add(time.Second)))
+		b.SetScreenInteractive(false)
+		for range 4 {
+			time.Sleep(45 * time.Second)
+			b.targetFor(N.NetworkTCP)
+			require.Equal(t, second, last())
+		}
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		b.checkAfterFailure(cancelled, errors.New("cancelled dial"))
+		require.Equal(t, second, last())
+		_, err = b.DialContext(ctx, N.NetworkTCP, M.Socksaddr{})
+		require.Error(t, err)
+		failure := last()
+		require.True(t, failure.After(second))
+		time.Sleep(time.Second)
+		_, _ = b.DialContext(ctx, N.NetworkTCP, M.Socksaddr{})
+		require.Equal(t, failure, last())
+		time.Sleep(45 * time.Second)
+		b.SetScreenInteractive(true)
+		awake := last()
+		require.True(t, awake.After(failure))
+		b.SetScreenInteractive(false)
+		time.Sleep(7 * time.Minute)
+		b.SetScreenInteractive(true)
+		require.Equal(t, awake, last())
+		b.targetFor(N.NetworkTCP)
+		require.True(t, last().After(awake))
+	})
 }

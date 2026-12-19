@@ -255,6 +255,9 @@ type URLTestGroup struct {
 	access                       sync.Mutex
 	updateAccess                 sync.Mutex
 	ticker                       *time.Ticker
+	tickerDone                   chan struct{}
+	screenOff                    bool
+	lastFailureCheck             time.Time
 	close                        chan struct{}
 	started                      bool
 	closed                       bool
@@ -322,13 +325,30 @@ func (g *URLTestGroup) Touch() {
 	if !g.autonomous && g.history.ExternallyManaged() {
 		return
 	}
-	if g.ticker != nil {
+	g.startTickerLocked(needsProbe)
+}
+
+func (g *URLTestGroup) startTickerLocked(needsProbe bool) {
+	if g.screenOff || g.ticker != nil || !g.started {
 		return
 	}
 	ticker := time.NewTicker(g.interval)
 	g.ticker = ticker
 	g.pauseCallback = pause.RegisterTicker(g.pause, ticker, g.interval, nil)
-	go g.loopCheck(ticker, g.close, needsProbe)
+	g.tickerDone = make(chan struct{})
+	go g.loopCheck(ticker, g.tickerDone, needsProbe)
+}
+
+func (g *URLTestGroup) stopTickerLocked() {
+	if g.ticker == nil {
+		return
+	}
+	g.ticker.Stop()
+	g.ticker = nil
+	close(g.tickerDone)
+	g.tickerDone = nil
+	g.pause.UnregisterCallback(g.pauseCallback)
+	g.pauseCallback = nil
 }
 
 func (g *URLTestGroup) Close() error {
@@ -342,12 +362,7 @@ func (g *URLTestGroup) Close() error {
 	if g.cancel != nil {
 		g.cancel()
 	}
-	if g.ticker != nil {
-		g.ticker.Stop()
-		g.ticker = nil
-		g.pause.UnregisterCallback(g.pauseCallback)
-		g.pauseCallback = nil
-	}
+	g.stopTickerLocked()
 	if g.close != nil {
 		close(g.close)
 	}
@@ -443,23 +458,20 @@ func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{},
 			return
 		case <-ticker.C:
 		}
-		if time.Since(g.lastActive.Load()) > g.idleTimeout {
-			g.access.Lock()
-			if g.ticker != ticker {
-				g.access.Unlock()
-				return
-			}
-			if time.Since(g.lastActive.Load()) > g.idleTimeout {
-				g.ticker.Stop()
-				g.ticker = nil
-				g.pause.UnregisterCallback(g.pauseCallback)
-				g.pauseCallback = nil
-				g.access.Unlock()
-				return
-			}
+		g.access.Lock()
+		if g.ticker != ticker {
 			g.access.Unlock()
+			return
 		}
-		g.CheckOutbounds(g.ctx, false)
+		if time.Since(g.lastActive.Load()) > g.idleTimeout {
+			g.stopTickerLocked()
+			g.access.Unlock()
+			return
+		}
+		g.access.Unlock()
+		// Profile ticks run from probe start, history is dated at completion.
+		// Applying the same interval again can skip every second tick.
+		g.CheckOutbounds(g.ctx, g.autonomous)
 	}
 }
 

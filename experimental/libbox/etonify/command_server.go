@@ -301,6 +301,15 @@ func (s *CommandServer) RecordScreenState(on bool) {
 	if recorder != nil {
 		recorder.RecordScreenState(on)
 	}
+	instance := s.StartedService.Instance()
+	if instance == nil || instance.Box() == nil {
+		return
+	}
+	for _, outbound := range instance.Box().Outbound().Outbounds() {
+		if observer, ok := outbound.(interface{ SetScreenInteractive(bool) }); ok {
+			observer.SetScreenInteractive(on)
+		}
+	}
 }
 
 func (s *CommandServer) ResetNetwork() {

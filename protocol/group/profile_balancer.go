@@ -326,6 +326,43 @@ func (b *ProfileBalancer) RefreshURLTestSelection() {
 	}
 }
 
+// SetScreenInteractive only suspends periodic probes, never the VPN or manual tests.
+func (b *ProfileBalancer) SetScreenInteractive(on bool) {
+	g := b.scheduler
+	if g == nil {
+		return
+	}
+	g.access.Lock()
+	defer g.access.Unlock()
+	screenOff := !on
+	if g.closed || g.screenOff == screenOff {
+		return
+	}
+	g.screenOff = screenOff
+	if screenOff {
+		g.stopTickerLocked()
+	} else if time.Since(g.lastActive.Load()) <= g.idleTimeout {
+		g.startTickerLocked(true)
+	}
+}
+
+// A failed connection may need a new route even with the screen off.
+// Coalesce bursts and let the probe confirm failure before switching.
+func (b *ProfileBalancer) checkAfterFailure(ctx context.Context, err error) {
+	g := b.scheduler
+	if g == nil || !g.autonomous || ctx.Err() != nil || E.IsClosedOrCanceled(err) ||
+		g.pause.IsDevicePaused() || g.pause.IsNetworkPaused() {
+		return
+	}
+	g.access.Lock()
+	defer g.access.Unlock()
+	if !g.started || g.checking.Load() || time.Since(g.lastFailureCheck) < 30*time.Second {
+		return
+	}
+	g.lastFailureCheck = time.Now()
+	go g.CheckOutbounds(g.ctx, true)
+}
+
 func (b *ProfileBalancer) InterfaceUpdated(ctx context.Context) {
 	scheduler := b.scheduler
 	if scheduler == nil || time.Since(scheduler.lastActive.Load()) > scheduler.idleTimeout ||
@@ -347,17 +384,29 @@ func (b *ProfileBalancer) targetFor(network string) adapter.Outbound {
 func (b *ProfileBalancer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	target := b.targetFor(network)
 	if target == nil {
-		return nil, E.New("profile balancer has no available ", network, " outbound: ", b.Tag())
+		err := E.New("profile balancer has no available ", network, " outbound: ", b.Tag())
+		b.checkAfterFailure(ctx, err)
+		return nil, err
 	}
-	return target.DialContext(ctx, network, destination)
+	conn, err := target.DialContext(ctx, network, destination)
+	if err != nil {
+		b.checkAfterFailure(ctx, err)
+	}
+	return conn, err
 }
 
 func (b *ProfileBalancer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	target := b.targetFor(N.NetworkUDP)
 	if target == nil {
-		return nil, E.New("profile balancer has no available UDP outbound: ", b.Tag())
+		err := E.New("profile balancer has no available UDP outbound: ", b.Tag())
+		b.checkAfterFailure(ctx, err)
+		return nil, err
 	}
-	return target.ListenPacket(ctx, destination)
+	conn, err := target.ListenPacket(ctx, destination)
+	if err != nil {
+		b.checkAfterFailure(ctx, err)
+	}
+	return conn, err
 }
 
 type profileCandidate struct {

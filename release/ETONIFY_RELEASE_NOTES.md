@@ -1,5 +1,10 @@
 ## Etonify Core 1.15
 
+### 1.15.0-beta.4-etonify.2
+
+- Suspend periodic provider probes while the Android screen is off. Refresh stale active groups when the screen wakes.
+- Keep provider checks on their configured interval and confirm dial failures with a rate-limited probe.
+
 ### 1.15.0-beta.4-etonify.1
 
 - Move the core to sing-box 1.15.0-beta.4 and update the pinned sing-tun fork.
