@@ -483,12 +483,30 @@ func (m mockLeafOutbound) ListenPacket(ctx context.Context, destination M.Socksa
 	return nil, errors.New("mock packet error")
 }
 
+type pendingProbeOutbound struct {
+	mockLeafOutbound
+	release <-chan struct{}
+}
+
+func (p pendingProbeOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	select {
+	case <-p.release:
+		return nil, errors.New("test probe released")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func TestStartURLTestForceDoesNotJoinFullSession(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	leaf1 := mockLeafOutbound{tag: "leaf-1"}
-	leaf2 := mockLeafOutbound{tag: "leaf-2"}
+	// Keep both sessions live while checking ownership. A fast dial error
+	// otherwise lets finishURLTestSession remove the targeted session first.
+	release := make(chan struct{})
+	defer close(release)
+	leaf1 := pendingProbeOutbound{mockLeafOutbound{tag: "leaf-1"}, release}
+	leaf2 := pendingProbeOutbound{mockLeafOutbound{tag: "leaf-2"}, release}
 	manager := selectionTestManager{outbounds: map[string]adapter.Outbound{
 		"leaf-1": leaf1,
 		"leaf-2": leaf2,
@@ -534,8 +552,9 @@ func TestStartURLTestForceDoesNotJoinFullSession(t *testing.T) {
 	require.NoError(t, err)
 
 	s.urlTestSessionAccess.Lock()
-	require.Nil(t, s.urlTestSessions["select\x00target\x00leaf-1"])
+	joined := s.urlTestSessions["select\x00target\x00leaf-1"]
 	s.urlTestSessionAccess.Unlock()
+	require.Nil(t, joined)
 
 	// 3. Targeted request WITH Force=true must NOT join full session; creates distinct targeted session
 	_, err = s.startURLTest(&URLTestRequest{
