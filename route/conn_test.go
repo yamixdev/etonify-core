@@ -72,7 +72,7 @@ func TestPacketHandshakeFailureClosesAndNotifies(t *testing.T) {
 	local := &handshakeFailPacketConn{}
 	remote := &closeTrackingPacketConn{}
 	var closedErr error
-	manager := NewConnectionManager(log.NewNOPFactory().Logger())
+	manager := NewConnectionManager(t.Context(), log.NewNOPFactory().Logger())
 	manager.NewPacketConnection(context.Background(), handshakeTestDialer{remote: remote}, local, adapter.InboundContext{}, func(err error) {
 		closedErr = err
 	})
@@ -85,7 +85,7 @@ func TestFailedTCPDialNotifiesSelectedGroup(t *testing.T) {
 	leaf := &routeTestOutbound{tag: "failed", networks: []string{N.NetworkTCP}}
 	group := &routeTestGroup{routeTestOutbound: &routeTestOutbound{tag: "automatic"}, tcp: leaf}
 	local := &closeTrackingConn{}
-	manager := NewConnectionManager(log.NewNOPFactory().Logger())
+	manager := NewConnectionManager(t.Context(), log.NewNOPFactory().Logger())
 	manager.NewConnection(context.Background(), failedTCPDialer{}, local, adapter.InboundContext{
 		OutboundChain: []adapter.Outbound{group, leaf},
 	}, nil)
@@ -97,7 +97,7 @@ func TestFailedUDPListenNotifiesSelectedGroup(t *testing.T) {
 	leaf := &routeTestOutbound{tag: "failed", networks: []string{N.NetworkUDP}}
 	group := &routeTestGroup{routeTestOutbound: &routeTestOutbound{tag: "automatic"}, udp: leaf}
 	local := &handshakeFailPacketConn{}
-	manager := NewConnectionManager(log.NewNOPFactory().Logger())
+	manager := NewConnectionManager(t.Context(), log.NewNOPFactory().Logger())
 	manager.NewPacketConnection(context.Background(), failedUDPListener{}, local, adapter.InboundContext{
 		OutboundChain: []adapter.Outbound{group, leaf},
 	}, nil)

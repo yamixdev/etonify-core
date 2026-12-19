@@ -125,9 +125,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			return
 		}
-		if ctx.Err() == nil {
-			reportOutboundDialFailure(metadata.OutboundChain, N.NetworkTCP)
-		}
+		m.reportOutboundDialFailure(ctx, metadata.OutboundChain, N.NetworkTCP, err)
 		var remoteString string
 		if len(metadata.DestinationAddresses) > 0 {
 			remoteString = "[" + strings.Join(common.Map(metadata.DestinationAddresses, netip.Addr.String), ",") + "]"
@@ -139,7 +137,6 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 			dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 		}
 		err = E.Cause(err, "open connection to ", remoteString, dialerString)
-		m.deleteURLTestHistory(metadata.OutboundChain, err)
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		m.logger.ErrorContext(ctx, err)
 		return
@@ -225,9 +222,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 				N.CloseOnHandshakeFailure(conn, onClose, err)
 				return
 			}
-			if ctx.Err() == nil {
-				reportOutboundDialFailure(metadata.OutboundChain, N.NetworkUDP)
-			}
+			m.reportOutboundDialFailure(ctx, metadata.OutboundChain, N.NetworkUDP, err)
 			var remoteString string
 			if len(metadata.DestinationAddresses) > 0 {
 				remoteString = "[" + strings.Join(common.Map(metadata.DestinationAddresses, netip.Addr.String), ",") + "]"
@@ -239,7 +234,6 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
 			}
 			err = E.Cause(err, "open packet connection to ", remoteString, dialerString)
-			m.deleteURLTestHistory(metadata.OutboundChain, err)
 			N.CloseOnHandshakeFailure(conn, onClose, err)
 			m.logger.ErrorContext(ctx, err)
 			return
@@ -264,9 +258,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 				N.CloseOnHandshakeFailure(conn, onClose, err)
 				return
 			}
-			if ctx.Err() == nil {
-				reportOutboundDialFailure(metadata.OutboundChain, N.NetworkUDP)
-			}
+			m.reportOutboundDialFailure(ctx, metadata.OutboundChain, N.NetworkUDP, err)
 			var dialerString string
 			if outbound, isOutbound := this.(adapter.Outbound); isOutbound {
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
@@ -333,20 +325,21 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 	go m.packetConnectionCopy(ctx, destination, conn, true, &done, onClose)
 }
 
-func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err error) {
-	if E.IsClosedOrCanceled(err) {
+func (m *ConnectionManager) reportOutboundDialFailure(ctx context.Context, chain []adapter.Outbound, network string, err error) {
+	if len(chain) < 2 || ctx.Err() != nil || E.IsClosedOrCanceled(err) {
 		return
 	}
-	urlTestGroups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.URLTestGroup, bool) {
-		group, isURLTestGroup := it.(adapter.URLTestGroup)
-		return group, isURLTestGroup
-	})
-	if len(urlTestGroups) == 0 {
-		return
-	}
-	m.urlTestHistory.DeleteURLTestHistory(chain[len(chain)-1].Tag())
-	for _, group := range slices.Backward(urlTestGroups) {
-		group.PerformUpdateCheck()
+	leaf := chain[len(chain)-1]
+	// Refresh inner groups first, so parents see their replacement server.
+	for _, outbound := range slices.Backward(chain[:len(chain)-1]) {
+		if observer, ok := outbound.(interface {
+			SelectedOutboundFailed(network string, selected adapter.Outbound)
+		}); ok {
+			observer.SelectedOutboundFailed(network, leaf)
+		} else if group, ok := outbound.(adapter.URLTestGroup); ok && m.urlTestHistory != nil {
+			m.urlTestHistory.DeleteURLTestHistory(leaf.Tag())
+			group.PerformUpdateCheck()
+		}
 	}
 }
 

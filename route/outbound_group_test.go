@@ -3,6 +3,7 @@ package route
 import (
 	"context"
 	"io"
+	"net/netip"
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -142,7 +143,7 @@ func TestReportOutboundDialFailureNotifiesNestedGroups(t *testing.T) {
 	leaf := &routeTestOutbound{tag: "failed", networks: []string{N.NetworkUDP}}
 	inner := &routeTestGroup{routeTestOutbound: &routeTestOutbound{tag: "inner"}, udp: leaf}
 	outer := &routeTestGroup{routeTestOutbound: &routeTestOutbound{tag: "outer"}, udp: inner}
-	reportOutboundDialFailure([]adapter.Outbound{outer, inner, leaf}, N.NetworkUDP)
+	new(ConnectionManager).reportOutboundDialFailure(t.Context(), []adapter.Outbound{outer, inner, leaf}, N.NetworkUDP, io.ErrUnexpectedEOF)
 	require.Equal(t, []string{"udp:failed"}, outer.failed)
 	require.Equal(t, []string{"udp:failed"}, inner.failed)
 }
@@ -175,4 +176,35 @@ func TestFlowInterrupterClosesFlowWhenSelectionChangesDuringAttach(t *testing.T)
 	tracker.AttachFlow(handle)
 	require.Equal(t, 1, handle.closed)
 	require.Empty(t, group.attached)
+}
+
+func TestCancelledDialKeepsGroupSelection(t *testing.T) {
+	leaf := &routeTestOutbound{tag: "healthy"}
+	group := &routeTestGroup{routeTestOutbound: &routeTestOutbound{tag: "auto"}, tcp: leaf}
+	chain := []adapter.Outbound{group, leaf}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	manager := new(ConnectionManager)
+	manager.reportOutboundDialFailure(ctx, chain, N.NetworkTCP, io.ErrUnexpectedEOF)
+	manager.reportOutboundDialFailure(t.Context(), chain, N.NetworkTCP, context.Canceled)
+	require.Empty(t, group.failed)
+}
+
+type routeTestIPOutbound struct{ *routeTestOutbound }
+
+func (*routeTestIPOutbound) IPOnly(*adapter.InboundContext) bool { return true }
+
+func TestNestedGroupRouteOnlyAddresses(t *testing.T) {
+	leaf := &routeTestOutbound{tag: "server", networks: []string{N.NetworkUDP}}
+	group := &routeTestGroup{routeTestOutbound: &routeTestOutbound{tag: "auto"}, udp: leaf}
+	addr := netip.MustParseAddr("192.0.2.1")
+	metadata := adapter.InboundContext{Network: N.NetworkUDP, DestinationAddressesRouteOnly: true, DestinationAddresses: []netip.Addr{addr}}
+	_, err := resolveOutbound(group, &metadata)
+	require.NoError(t, err)
+	require.Empty(t, metadata.DestinationAddresses)
+	group.udp = &routeTestIPOutbound{leaf}
+	metadata.DestinationAddresses = []netip.Addr{addr}
+	_, err = resolveOutbound(group, &metadata)
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{addr}, metadata.DestinationAddresses)
 }

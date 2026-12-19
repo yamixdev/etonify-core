@@ -41,7 +41,11 @@ concurrency:
 
 jobs:
   test:
-    name: Go tests
+    name: Go tests (${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [standard, race, compatibility]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -59,33 +63,41 @@ jobs:
       - name: Verify baseline
         run: bash release/verify_etonify_baseline.sh
       - name: Check scoped shutdown regression
+        if: matrix.suite == 'race'
         run: go test -race -count=1 -run '^TestScope' ./adapter
       - name: Verify libbox version source
+        if: matrix.suite == 'standard'
         run: go test ./cmd/internal/build_libbox
       - name: Test
+        if: matrix.suite == 'standard'
         run: go test -count=1 -exec sudo ./...
       - name: Race test forward NAT and device lifecycle
+        if: matrix.suite == 'race'
         run: >-
           go test -race -count=1
           ./common/kernelports ./common/forwardnat
           ./transport/device ./transport/wireguard ./protocol/wireguard ./route
       - name: Verify pinned sing-tun fragment behavior
+        if: matrix.suite == 'race'
         run: |
           python3 -B release/verify_forward_nat_test.py
           python3 -B release/verify_forward_nat.py --race --strict
       - name: Compile non-Android forward NAT consumers
+        if: matrix.suite == 'compatibility'
         run: >-
           go test -run '^$'
           -tags 'with_quic,with_utls,with_wireguard,with_tailscale,with_openvpn,with_openconnect'
           ./protocol/masque ./protocol/openvpn ./protocol/openconnect
           ./protocol/tailscale ./protocol/wireguard ./transport/wireguard
       - name: Validate Android configuration corpus
+        if: matrix.suite == 'compatibility'
         run: >-
           go test
           -tags "with_quic,with_utls"
           -run 'TestEtonify(AndroidConfigCorpus|NaiveConfigSchema)'
           ./experimental/libbox/etonify
       - name: Race test Etonify runtime paths
+        if: matrix.suite == 'race'
         run: >-
           go test -race
           ./common/interrupt
@@ -96,10 +108,13 @@ jobs:
           ./protocol/vless/...
           ./transport/v2rayxhttp
       - name: Race test QUIC runtime paths
+        if: matrix.suite == 'race'
         run: go test -race -tags with_quic ./dns/transport/quic ./transport/v2rayquic
       - name: Race test TLS and REALITY compatibility
+        if: matrix.suite == 'race'
         run: go test -race -tags with_utls ./common/tls
       - name: Resource and performance gate
+        if: matrix.suite == 'standard'
         run: bash release/verify_etonify_performance.sh
 
   tun:

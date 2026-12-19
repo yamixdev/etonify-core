@@ -1,4 +1,11 @@
-## Etonify Core 1.15 alpha test base
+## Etonify Core 1.15
+
+### 1.15.0-beta.4-etonify.1
+
+- Move the core to sing-box 1.15.0-beta.4 and update the pinned sing-tun fork.
+- Keep the Android gomobile API in experimental/libbox/etonify alongside the upstream FFI package.
+- Preserve Xray profile selection, per-network latency history, XHTTP, TLS fragmentation and VLESS support.
+- Refresh nested groups once per failed dial and keep the current selection on cancellation.
 
 ### 1.15.0-alpha.10-etonify.17
 

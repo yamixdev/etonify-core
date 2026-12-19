@@ -104,17 +104,3 @@ func outboundChainSelected(chain []adapter.Outbound, network string) bool {
 	}
 	return true
 }
-
-func reportOutboundDialFailure(chain []adapter.Outbound, network string) {
-	if len(chain) == 0 {
-		return
-	}
-	leaf := chain[len(chain)-1]
-	for _, outbound := range chain[:len(chain)-1] {
-		if observer, ok := outbound.(interface {
-			SelectedOutboundFailed(network string, selected adapter.Outbound)
-		}); ok {
-			observer.SelectedOutboundFailed(network, leaf)
-		}
-	}
-}

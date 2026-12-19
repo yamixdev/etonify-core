@@ -69,7 +69,7 @@ func TestPacketConnectionDistinguishesOutboundBlockFromSocketFailure(t *testing.
 			}
 			conn := &rejectTestPacketConn{}
 			var closedWith error
-			NewConnectionManager(capture).NewPacketConnection(ctx, dialer, conn, adapter.InboundContext{
+			NewConnectionManager(ctx, capture).NewPacketConnection(ctx, dialer, conn, adapter.InboundContext{
 				Destination:   M.ParseSocksaddr("example.test:443"),
 				OutboundChain: []adapter.Outbound{group, leaf},
 			}, func(err error) {
