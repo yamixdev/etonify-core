@@ -163,6 +163,8 @@ func (w *platformInterfaceWrapper) NetworkInterfaces() ([]adapter.NetworkInterfa
 	return interfaces, nil
 }
 
+func (w *platformInterfaceWrapper) UnderAppStore() bool { return false }
+
 func (w *platformInterfaceWrapper) UnderNetworkExtension() bool {
 	return w.iif.UnderNetworkExtension()
 }

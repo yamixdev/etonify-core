@@ -5,7 +5,6 @@ go 1.26.11
 replace github.com/sagernet/sing-tun v0.9.7-0.20261217104837-1f4fbb5fdec8 => ./third_party/sing-tun
 
 require (
-	lukechampine.com/blake3 v1.3.0
 	filippo.io/age v1.3.1
 	github.com/caddyserver/certmagic v0.25.3-0.20260421143802-60d9d8b415d6
 	github.com/caddyserver/zerossl v0.1.5
@@ -39,6 +38,7 @@ require (
 	github.com/sagernet/cronet-go/all v0.0.0-20261219121230-29b0a1b87e3e
 	github.com/sagernet/fswatch v0.1.3-0.20261206004412-0f3da2cc8c36
 	github.com/sagernet/gliderssh v0.3.4-0.20261023092853-e0cad6d28647
+	github.com/sagernet/gomobile v0.1.12
 	github.com/sagernet/netlink v0.0.0-20261125120807-b006b90aa077
 	github.com/sagernet/nftables v0.3.0-mod.4.0.20261114074246-0b310c3e010b
 	github.com/sagernet/quic-go v0.66.0-sing-box-mod.1.0.20261130042949-65dfae751cb1
@@ -55,7 +55,6 @@ require (
 	github.com/sagernet/sing-shadowtls v0.2.2-0.20261130041900-48a23e99c5db
 	github.com/sagernet/sing-snell v0.0.0-20261130040758-408285b2f496
 	github.com/sagernet/sing-sstp v0.0.0-20261219002605-1b06ff5a4363
-	github.com/sagernet/gomobile v0.1.12
 	github.com/sagernet/sing-tun v0.9.7-0.20261217104837-1f4fbb5fdec8
 	github.com/sagernet/sing-usbip v0.0.0-20261215065319-9b98aa2e5327
 	github.com/sagernet/sing-vmess v0.2.9-0.20261215040148-b26a184b5b73
@@ -83,6 +82,7 @@ require (
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
 	howett.net/plist v1.0.1
+	lukechampine.com/blake3 v1.3.0
 )
 
 require (

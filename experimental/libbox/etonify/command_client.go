@@ -1213,23 +1213,23 @@ func (c *CommandClient) SubscribeOpenConnectStatus(handler OpenConnectStatusHand
 }
 
 func (c *CommandClient) SubmitOpenConnectAuthResponse(endpointTag string, challengeID string, response *OpenConnectAuthResponse) error {
-	submission := &daemon.OpenConnectAuthResponseSubmission{
+	submission := &daemon.VPNAuthResponseSubmission{
 		EndpointTag: endpointTag,
 		ChallengeID: challengeID,
 	}
 	if response.formValues != nil {
-		submission.Response = &daemon.OpenConnectAuthResponseSubmission_Form{Form: &daemon.OpenConnectAuthFormResponse{
+		submission.Response = &daemon.VPNAuthResponseSubmission_Form{Form: &daemon.VPNAuthFormResponse{
 			Values: response.formValues.values,
 		}}
 	}
 	if response.browserResult != nil {
-		submission.Response = &daemon.OpenConnectAuthResponseSubmission_Browser{Browser: &daemon.OpenConnectBrowserResult{
+		submission.Response = &daemon.VPNAuthResponseSubmission_Browser{Browser: &daemon.VPNBrowserResult{
 			FinalURL: response.browserResult.FinalURL,
-			Cookies: common.Map(response.browserResult.cookies, func(cookie openConnectBrowserCookie) *daemon.OpenConnectBrowserCookie {
-				return &daemon.OpenConnectBrowserCookie{Name: cookie.Name, Value: cookie.Value}
+			Cookies: common.Map(response.browserResult.cookies, func(cookie openConnectBrowserCookie) *daemon.VPNBrowserCookie {
+				return &daemon.VPNBrowserCookie{Name: cookie.Name, Value: cookie.Value}
 			}),
-			Headers: common.Map(response.browserResult.headers, func(header openConnectBrowserHeader) *daemon.OpenConnectBrowserHeader {
-				return &daemon.OpenConnectBrowserHeader{Name: header.Name, Values: header.Values}
+			Headers: common.Map(response.browserResult.headers, func(header openConnectBrowserHeader) *daemon.VPNBrowserHeader {
+				return &daemon.VPNBrowserHeader{Name: header.Name, Values: header.Values}
 			}),
 		}}
 	}
@@ -1244,7 +1244,7 @@ func (c *CommandClient) SubmitOpenConnectAuthResponse(endpointTag string, challe
 
 func (c *CommandClient) CancelOpenConnectAuthChallenge(endpointTag string, challengeID string) error {
 	_, err := callWithResult(c, func(ctx context.Context, client daemon.StartedServiceClient) (*emptypb.Empty, error) {
-		return client.CancelOpenConnectAuthChallenge(ctx, &daemon.OpenConnectAuthChallengeCancel{
+		return client.CancelOpenConnectAuthChallenge(ctx, &daemon.VPNAuthChallengeCancel{
 			EndpointTag: endpointTag,
 			ChallengeID: challengeID,
 		})
@@ -1286,7 +1286,7 @@ func (c *CommandClient) SubmitOpenVPNChallengeResponse(endpointTag string, chall
 
 func (c *CommandClient) CancelOpenVPNChallenge(endpointTag string, challengeID string) error {
 	_, err := callWithResult(c, func(ctx context.Context, client daemon.StartedServiceClient) (*emptypb.Empty, error) {
-		return client.CancelOpenVPNChallenge(ctx, &daemon.OpenVPNChallengeCancel{
+		return client.CancelOpenVPNChallenge(ctx, &daemon.VPNAuthChallengeCancel{
 			EndpointTag: endpointTag,
 			ChallengeID: challengeID,
 		})

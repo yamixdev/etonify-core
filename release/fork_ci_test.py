@@ -42,7 +42,11 @@ class ForkCITests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/etonify-libbox.yml").read_text()
         self.assertIn("- '.gitmodules'", workflow)
         self.assertIn("- 'third_party/sing-tun'", workflow)
-        self.assertEqual(2, workflow.count("git submodule update --init -- third_party/sing-tun"))
+        self.assertIn("needs: [test, tun]", workflow)
+        for job in ("test", "tun", "android"):
+            body = workflow.split(f"\n  {job}:\n", 1)[1].split("\n\n  ", 1)[0]
+            self.assertEqual(1, body.count("git submodule update --init -- third_party/sing-tun"))
+            self.assertIn("bash release/verify_etonify_baseline.sh", body)
         self.assertIn("go test -race -count=1 -run '^TestEtonify' .", workflow)
         self.assertIn("go test -count=1 -exec sudo ./...", workflow)
         baseline = (ROOT / "release/verify_etonify_baseline.sh").read_text()

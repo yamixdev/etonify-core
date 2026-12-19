@@ -11,7 +11,8 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-func resolveOutbound(outbound adapter.Outbound, network string) ([]adapter.Outbound, error) {
+func resolveOutbound(outbound adapter.Outbound, metadata *adapter.InboundContext) ([]adapter.Outbound, error) {
+	network := metadata.Network
 	if outbound == nil {
 		return nil, E.New("missing outbound")
 	}
@@ -39,7 +40,21 @@ func resolveOutbound(outbound adapter.Outbound, network string) ([]adapter.Outbo
 	if !common.Contains(outbound.Network(), network) {
 		return nil, E.New(strings.ToUpper(network), " is not supported by outbound: ", outbound.Tag())
 	}
+	if metadata.DestinationAddressesRouteOnly && !outboundRequiresIP(outbound, metadata) {
+		metadata.DestinationAddresses = nil
+	}
 	return chain, nil
+}
+
+func outboundRequiresIP(outbound adapter.Outbound, metadata *adapter.InboundContext) bool {
+	switch outbound := outbound.(type) {
+	case adapter.FlowOutbound:
+		return true
+	case adapter.IPOnlyOutbound:
+		return outbound.IPOnly(metadata)
+	default:
+		return false
+	}
 }
 
 type outboundInterrupt struct {

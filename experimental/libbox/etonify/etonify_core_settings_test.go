@@ -12,7 +12,7 @@ import (
 
 // These exact configs are also generated and compared by the Flutter tests.
 func TestEtonifyAndroidConfigCorpusCoreSettings(t *testing.T) {
-	content, err := os.ReadFile("testdata/etonify_core_settings.json")
+	content, err := os.ReadFile("../testdata/etonify_core_settings.json")
 	require.NoError(t, err)
 	var cases []struct {
 		Name     string          `json:"name"`

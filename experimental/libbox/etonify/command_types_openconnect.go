@@ -214,14 +214,14 @@ func openConnectEndpointStatusFromGRPC(status *daemon.OpenConnectEndpointStatus)
 		form := status.AuthChallenge.GetForm()
 		if form != nil {
 			challenge.Form = &OpenConnectAuthForm{
-				fields: common.Map(form.Fields, func(field *daemon.OpenConnectAuthFormField) *OpenConnectAuthFormField {
+				fields: common.Map(form.Fields, func(field *daemon.VPNAuthFormField) *OpenConnectAuthFormField {
 					return &OpenConnectAuthFormField{
 						SubmissionKey: field.SubmissionKey,
 						Name:          field.Name,
 						Label:         field.Label,
 						Kind:          field.Kind,
 						Value:         field.Value,
-						options: common.Map(field.Options, func(option *daemon.OpenConnectAuthFormChoice) *OpenConnectAuthFormChoice {
+						options: common.Map(field.Options, func(option *daemon.VPNAuthFormChoice) *OpenConnectAuthFormChoice {
 							return &OpenConnectAuthFormChoice{
 								Value: option.Value,
 								Label: option.Label,

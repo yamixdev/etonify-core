@@ -22,7 +22,9 @@ type lifecycleTun struct {
 func (t *lifecycleTun) Close() error { t.closes.Add(1); return t.err }
 func seededSystemDevice() (*systemDevice, *lifecycleTun) {
 	t := &lifecycleTun{}
-	return &systemDevice{device: t, ports: &kernelports.Pool{}, options: Options{Logger: log.NewNOPFactory().Logger()}}, t
+	readLoopDone := make(chan struct{})
+	close(readLoopDone)
+	return &systemDevice{device: t, readLoopDone: readLoopDone, ports: &kernelports.Pool{}, options: Options{Logger: log.NewNOPFactory().Logger()}}, t
 }
 func TestSystemDeviceRepeatedStartKeepsPool(t *testing.T) {
 	d, _ := seededSystemDevice()

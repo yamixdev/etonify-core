@@ -13,7 +13,7 @@ import (
 // The client tests migrate input -> expected using this same corpus. The core
 // consumes only the normalized output: it must not implement a second importer.
 func TestEtonifyAndroidConfigCorpusSchema114(t *testing.T) {
-	content, err := os.ReadFile("testdata/etonify_schema114.json")
+	content, err := os.ReadFile("../testdata/etonify_schema114.json")
 	require.NoError(t, err)
 	var cases []struct {
 		Name     string         `json:"name"`

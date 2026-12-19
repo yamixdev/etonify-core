@@ -109,6 +109,8 @@ func (s *platformInterfaceStub) NetworkInterfaces() ([]adapter.NetworkInterface,
 	return nil, os.ErrInvalid
 }
 
+func (s *platformInterfaceStub) UnderAppStore() bool { return false }
+
 func (s *platformInterfaceStub) UnderNetworkExtension() bool {
 	return false
 }

@@ -72,11 +72,11 @@ func TestResolveOutboundFollowsNestedGroupsPerNetwork(t *testing.T) {
 	inner := &routeTestGroup{routeTestOutbound: &routeTestOutbound{tag: "fastest"}, tcp: tcp, udp: udp}
 	outer := &routeTestGroup{routeTestOutbound: &routeTestOutbound{tag: "selected"}, tcp: inner, udp: inner}
 
-	tcpChain, err := resolveOutbound(outer, N.NetworkTCP)
+	tcpChain, err := resolveOutbound(outer, &adapter.InboundContext{Network: N.NetworkTCP})
 	require.NoError(t, err)
 	require.Equal(t, []adapter.Outbound{outer, inner, tcp}, tcpChain)
 
-	udpChain, err := resolveOutbound(outer, N.NetworkUDP)
+	udpChain, err := resolveOutbound(outer, &adapter.InboundContext{Network: N.NetworkUDP})
 	require.NoError(t, err)
 	require.Equal(t, []adapter.Outbound{outer, inner, udp}, udpChain)
 }
@@ -92,7 +92,7 @@ func TestResolveOutboundLeavesContextualGroupForFlowDispatch(t *testing.T) {
 		tcp:               tcp,
 	}}
 	outer := &routeTestGroup{routeTestOutbound: &routeTestOutbound{tag: "select"}, tcp: profile}
-	chain, err := resolveOutbound(outer, N.NetworkTCP)
+	chain, err := resolveOutbound(outer, &adapter.InboundContext{Network: N.NetworkTCP})
 	require.NoError(t, err)
 	require.Equal(t, []adapter.Outbound{outer, profile}, chain)
 }
@@ -100,7 +100,7 @@ func TestResolveOutboundLeavesContextualGroupForFlowDispatch(t *testing.T) {
 func TestResolveOutboundRejectsUnsupportedNestedSelection(t *testing.T) {
 	tcp := &routeTestOutbound{tag: "tcp-node", networks: []string{N.NetworkTCP}}
 	group := &routeTestGroup{routeTestOutbound: &routeTestOutbound{tag: "selected"}, tcp: tcp}
-	_, err := resolveOutbound(group, N.NetworkUDP)
+	_, err := resolveOutbound(group, &adapter.InboundContext{Network: N.NetworkUDP})
 	require.ErrorContains(t, err, "UDP is not supported")
 }
 

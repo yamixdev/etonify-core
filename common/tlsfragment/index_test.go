@@ -24,8 +24,9 @@ func TestIndexTLSServerName(t *testing.T) {
 
 	t.Run("record fragmentation on second ClientHello after compatibility CCS", func(t *testing.T) {
 		recorded := &recordingConn{}
-		conn := tf.NewConn(recorded, context.Background(), false, true, 0)
-		_, err := conn.Write(payload)
+		conn, err := tf.NewConn(recorded, context.Background(), "record", 0)
+		require.NoError(t, err)
+		_, err = conn.Write(payload)
 		require.NoError(t, err)
 		require.False(t, conn.WriterReplaceable())
 		recorded.output.Reset()
