@@ -142,7 +142,7 @@ type RawDefaultRule struct {
 	IPVersion                int                                                                         `json:"ip_version,omitempty" enum:"4,6"`
 	Network                  badoption.Listable[string]                                                  `json:"network,omitempty" enum:"tcp,udp,icmp"`
 	AuthUser                 badoption.Listable[string]                                                  `json:"auth_user,omitempty"`
-	Protocol                 badoption.Listable[string]                                                  `json:"protocol,omitempty" enum:"tls,http,quic,dns,stun,bittorrent,dtls,ssh,rdp,ntp"`
+	Protocol                 badoption.Listable[string]                                                  `json:"protocol,omitempty" enum:"tls,http,quic,dns,stun,wireguard,tailscale-disco,bittorrent,dtls,ssh,rdp,ntp"`
 	Client                   badoption.Listable[string]                                                  `json:"client,omitempty"`
 	Domain                   badoption.Listable[string]                                                  `json:"domain,omitempty"`
 	DomainSuffix             badoption.Listable[string]                                                  `json:"domain_suffix,omitempty"`
@@ -175,6 +175,7 @@ type RawDefaultRule struct {
 	InterfaceAddress         *badjson.TypedMap[string, badoption.Listable[*badoption.Prefixable]]        `json:"interface_address,omitempty"`
 	NetworkInterfaceAddress  *badjson.TypedMap[InterfaceType, badoption.Listable[*badoption.Prefixable]] `json:"network_interface_address,omitempty"`
 	DefaultInterfaceAddress  badoption.Listable[*badoption.Prefixable]                                   `json:"default_interface_address,omitempty"`
+	GatewayMACAddress        badoption.Listable[string]                                                  `json:"gateway_mac_address,omitempty"`
 	SourceMACAddress         badoption.Listable[string]                                                  `json:"source_mac_address,omitempty"`
 	SourceHostname           badoption.Listable[string]                                                  `json:"source_hostname,omitempty"`
 	PreferredBy              badoption.Listable[string]                                                  `json:"preferred_by,omitempty"`
@@ -197,12 +198,12 @@ func (r DefaultRule) MarshalJSON() ([]byte, error) {
 	return badjson.MarshallObjects(r.RawDefaultRule, r.RuleAction)
 }
 
-func (r *DefaultRule) UnmarshalJSON(data []byte) error {
-	err := json.Unmarshal(data, &r.RawDefaultRule)
+func (r *DefaultRule) UnmarshalJSONContext(ctx context.Context, data []byte) error {
+	err := json.UnmarshalContext(ctx, data, &r.RawDefaultRule)
 	if err != nil {
 		return err
 	}
-	return badjson.UnmarshallExcluded(data, &r.RawDefaultRule, &r.RuleAction)
+	return badjson.UnmarshallExcludedContext(ctx, data, &r.RawDefaultRule, &r.RuleAction)
 }
 
 func (r DefaultRule) IsValid() bool {
@@ -226,12 +227,12 @@ func (r LogicalRule) MarshalJSON() ([]byte, error) {
 	return badjson.MarshallObjects(r.RawLogicalRule, r.RuleAction)
 }
 
-func (r *LogicalRule) UnmarshalJSON(data []byte) error {
-	err := json.Unmarshal(data, &r.RawLogicalRule)
+func (r *LogicalRule) UnmarshalJSONContext(ctx context.Context, data []byte) error {
+	err := json.UnmarshalContext(ctx, data, &r.RawLogicalRule)
 	if err != nil {
 		return err
 	}
-	return badjson.UnmarshallExcluded(data, &r.RawLogicalRule, &r.RuleAction)
+	return badjson.UnmarshallExcludedContext(ctx, data, &r.RawLogicalRule, &r.RuleAction)
 }
 
 func rulePayloadWithoutType(ctx context.Context, data []byte) ([]byte, error) {

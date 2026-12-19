@@ -2,7 +2,7 @@ package wireguard
 
 import (
 	"context"
-	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -12,6 +12,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/kernelports"
+	transportDevice "github.com/sagernet/sing-box/transport/device"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -30,6 +31,8 @@ type systemDevice struct {
 	device          tun.Tun
 	ports           atomic.Pointer[kernelports.Pool]
 	batchDevice     tun.LinuxTUN
+	readBuffers     [][]byte
+	readSizes       []int
 	events          chan wgTun.Event
 	closeOnce       sync.Once
 	lifecycleAccess sync.Mutex
@@ -39,13 +42,9 @@ type systemDevice struct {
 }
 
 func newSystemDevice(options DeviceOptions) (*systemDevice, error) {
-	if options.Name == "" {
-		options.Name = tun.CalculateInterfaceName("wg")
-	}
 	inet4Address, inet6Address := deviceAddresses(options.Address)
 	return &systemDevice{
 		options:      options,
-		dialer:       options.CreateDialer(options.Name),
 		events:       make(chan wgTun.Event, 1),
 		inet4Address: inet4Address,
 		inet6Address: inet6Address,
@@ -113,7 +112,7 @@ func (w *systemDevice) Start() error {
 	if runtime.GOOS == "darwin" {
 		tunOptions.AutoRoute = true
 	}
-	tunInterface, err := tun.New(tunOptions)
+	tunInterface, err := transportDevice.OpenTun(&tunOptions, "wg", "")
 	if err != nil {
 		return err
 	}
@@ -122,6 +121,8 @@ func (w *systemDevice) Start() error {
 		tunInterface.Close()
 		return err
 	}
+	w.options.Name = tunOptions.Name
+	w.dialer = w.options.CreateDialer(tunOptions.Name)
 	ports, err := kernelports.New()
 	if err != nil {
 		w.options.Logger.Warn(E.Cause(err, "reserve selector ports"))
@@ -142,18 +143,33 @@ func (w *systemDevice) File() *os.File {
 	return nil
 }
 
-func (w *systemDevice) Read(bufs [][]byte, sizes []int, offset int) (count int, err error) {
-	if w.batchDevice != nil {
-		count, err = w.batchDevice.BatchRead(bufs, offset-tun.PacketOffset, sizes)
-	} else {
-		sizes[0], err = w.device.Read(bufs[0][offset-tun.PacketOffset:])
-		if err == nil {
-			count = 1
-		} else if errors.Is(err, tun.ErrTooManySegments) {
-			err = wgTun.ErrTooManySegments
+func (w *systemDevice) Read(slab []byte, packets []wgTun.ReadPacket) (int, error) {
+	if w.batchDevice == nil {
+		n, err := w.device.Read(slab[wgTun.ReadPacketSpacing-tun.PacketOffset : len(slab)-wgTun.ReadPacketSpacing])
+		if err != nil {
+			return 0, err
 		}
+		if n < tun.PacketOffset {
+			return 0, io.ErrUnexpectedEOF
+		}
+		packets[0] = wgTun.ReadPacket{Offset: wgTun.ReadPacketSpacing, Size: n - tun.PacketOffset}
+		return 1, nil
 	}
-	return
+	stride := wgTun.ReadPacketSpacing + int(w.options.MTU)
+	batchSize := min(len(packets), (len(slab)-wgTun.ReadPacketSpacing)/stride)
+	if cap(w.readBuffers) < batchSize {
+		w.readBuffers = make([][]byte, batchSize)
+		w.readSizes = make([]int, batchSize)
+	}
+	buffers := w.readBuffers[:batchSize]
+	for i := range buffers {
+		buffers[i] = slab[i*stride : (i+1)*stride]
+	}
+	count, err := w.batchDevice.BatchRead(buffers, wgTun.ReadPacketSpacing, w.readSizes[:batchSize])
+	for i := range count {
+		packets[i] = wgTun.ReadPacket{Offset: i*stride + wgTun.ReadPacketSpacing, Size: w.readSizes[i]}
+	}
+	return count, err
 }
 
 func (w *systemDevice) Write(bufs [][]byte, offset int) (count int, err error) {

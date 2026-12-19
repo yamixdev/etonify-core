@@ -22,8 +22,10 @@ type Device interface {
 	Start() error
 	UpdateConfiguration(configuration Configuration) error
 	WriteInboundBuffers(packetBuffers []*buf.Buffer) error
+	WaitWriteInboundBuffers(packetBuffers []*buf.Buffer) error
 	SetPacketWriter(writer PacketWriter)
 	PortAddresses() (netip.Addr, netip.Addr)
+	IsLocalAddress(address netip.Addr) bool
 	PortMTU() uint32
 	AttachReturn(returnPath tun.Return) error
 	DetachReturn(returnPath tun.Return) error
@@ -51,6 +53,7 @@ type Options struct {
 	PacketFrontHeadroom int
 	PacketRearHeadroom  int
 	Route               func(packet []byte) *tun.OutboundQueue
+	RouteByDestination  func(destination netip.Addr) *tun.OutboundQueue
 	Configuration       Configuration
 }
 

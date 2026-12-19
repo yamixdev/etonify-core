@@ -3,7 +3,6 @@ package option
 import (
 	"net/netip"
 
-	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/json/badoption"
 )
 
@@ -86,7 +85,7 @@ type OpenVPNServerEndpointOptions struct {
 	PeerAddressIPv6     *badoption.Addr                  `json:"peer_address_ipv6,omitempty"`
 	Topology            string                           `json:"topology,omitempty" enum:"net30,p2p,subnet"`
 	DuplicateCN         bool                             `json:"duplicate_cn,omitempty"`
-	Users               []auth.User                      `json:"users,omitempty"`
+	Users               []VPNServerUser                  `json:"users,omitempty"`
 	StaticKey           badoption.Listable[string]       `json:"static_key,omitempty"`
 	StaticKeyPath       string                           `json:"static_key_path,omitempty"`
 	KeyDirection        string                           `json:"key_direction,omitempty" enum:"server,client"`
@@ -196,7 +195,7 @@ type OpenVPNPushOptions struct {
 }
 
 type OpenVPNPushDNSServerOptions struct {
-	Priority       int                    `json:"priority"`
+	Priority       int                    `json:"priority,omitempty"`
 	Addresses      LegacyListable[string] `json:"addresses"`
 	ResolveDomains LegacyListable[string] `json:"resolve_domains,omitempty"`
 	DNSSEC         string                 `json:"dnssec,omitempty" enum:"yes,optional,no"`

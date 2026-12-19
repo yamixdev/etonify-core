@@ -295,8 +295,8 @@ func (b *ProfileBalancer) Close() error {
 	return nil
 }
 
-func (b *ProfileBalancer) All() []string        { return b.Dependencies() }
-func (b *ProfileBalancer) References() []string { return b.Dependencies() }
+func (b *ProfileBalancer) All() []string                    { return b.Dependencies() }
+func (b *ProfileBalancer) References() ([]string, []string) { return b.Dependencies(), nil }
 
 func (b *ProfileBalancer) Selected(network string) adapter.Outbound {
 	return b.pick(network, false)

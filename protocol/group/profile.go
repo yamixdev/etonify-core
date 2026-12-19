@@ -116,8 +116,8 @@ func (p *Profile) Close() error {
 	return err
 }
 
-func (p *Profile) All() []string        { return p.Dependencies() }
-func (p *Profile) References() []string { return p.Dependencies() }
+func (p *Profile) All() []string                    { return p.Dependencies() }
+func (p *Profile) References() ([]string, []string) { return p.Dependencies(), nil }
 
 func (p *Profile) Selected(network string) adapter.Outbound {
 	return p.match(&adapter.InboundContext{Network: network})

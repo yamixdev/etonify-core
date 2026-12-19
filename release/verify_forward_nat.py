@@ -11,7 +11,7 @@ import tempfile
 
 from sing_tun_pin import dependency_metadata
 
-EXPECTED_VERSION = "v0.9.7-0.20261009022811-5c2edb183cc9"
+EXPECTED_VERSION = "v0.9.7-0.20261217104837-1f4fbb5fdec8"
 
 
 def verify(go, root, race=False, run=subprocess.run, strict=False):

@@ -9,16 +9,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-
-	"github.com/database64128/tfo-go/v2"
 )
 
 type slowOpenConn struct {
-	dialer      *tfo.Dialer
+	dialer      *DefaultDialer
 	ctx         context.Context
 	cancel      context.CancelFunc
 	network     string
@@ -31,25 +30,17 @@ type slowOpenConn struct {
 	err         error
 }
 
-func DialSlowContext(dialer *tfo.Dialer, ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	if dialer.DisableTFO || N.NetworkName(network) != N.NetworkTCP {
-		switch N.NetworkName(network) {
-		case N.NetworkTCP, N.NetworkUDP:
-			return dialer.Dialer.DialContext(ctx, network, destination.String())
-		default:
-			return dialer.Dialer.DialContext(ctx, network, destination.AddrString())
-		}
-	}
+func (d *DefaultDialer) newSlowOpenConn(ctx context.Context, network string, destination M.Socksaddr) *slowOpenConn {
 	dialCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	return &slowOpenConn{
-		dialer:      dialer,
+		dialer:      d,
 		ctx:         dialCtx,
 		cancel:      cancel,
 		network:     network,
 		destination: destination,
 		create:      make(chan struct{}),
 		done:        make(chan struct{}),
-	}, nil
+	}
 }
 
 func (c *slowOpenConn) Read(b []byte) (n int, err error) {
@@ -85,7 +76,13 @@ func (c *slowOpenConn) Write(b []byte) (n int, err error) {
 		return 0, os.ErrClosed
 	default:
 	}
-	conn, err := c.dialer.DialContext(c.ctx, c.network, c.destination.String(), b)
+	conn, err := listener.ListenNetworkNamespace[net.Conn](c.ctx, c.dialer.netns, func() (net.Conn, error) {
+		dialer, err := c.dialer.dialerFor(N.NetworkTCP, c.destination.IsIPv6())
+		if err != nil {
+			return nil, err
+		}
+		return dialer.DialContext(c.ctx, c.network, c.destination.String(), b)
+	})
 	if err != nil {
 		c.err = err
 	} else {

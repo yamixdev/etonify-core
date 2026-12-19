@@ -6,14 +6,14 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"math/rand"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/tlsfragment"
-	"github.com/sagernet/sing-box/common/tlsspoof"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
@@ -23,22 +23,17 @@ import (
 	"github.com/sagernet/sing/service/filemanager"
 
 	utls "github.com/metacubex/utls"
-	"golang.org/x/net/http2"
 )
 
 type UTLSClientConfig struct {
-	ctx                   context.Context
-	config                *utls.Config
-	serverName            string
-	disableSNI            bool
-	verifyServerName      bool
-	handshakeTimeout      time.Duration
-	id                    utls.ClientHelloID
-	fragment              bool
-	fragmentFallbackDelay time.Duration
-	recordFragment        bool
-	spoof                 string
-	spoofMethod           tlsspoof.Method
+	ctx              context.Context
+	config           *utls.Config
+	serverName       string
+	disableSNI       bool
+	verifyServerName bool
+	handshakeTimeout time.Duration
+	id               utls.ClientHelloID
+	clientHello      clientHelloOptions
 }
 
 func (c *UTLSClientConfig) ServerName() string {
@@ -64,7 +59,7 @@ func (c *UTLSClientConfig) NextProtos() []string {
 }
 
 func (c *UTLSClientConfig) SetNextProtos(nextProto []string) {
-	if len(nextProto) == 1 && nextProto[0] == http2.NextProtoTLS {
+	if len(nextProto) == 1 && nextProto[0] == "h2" {
 		nextProto = append(nextProto, "http/1.1")
 	}
 	c.config.NextProtos = nextProto
@@ -83,10 +78,7 @@ func (c *UTLSClientConfig) STDConfig() (*STDConfig, error) {
 }
 
 func (c *UTLSClientConfig) Client(conn net.Conn) (Conn, error) {
-	if c.fragment || c.recordFragment {
-		conn = tf.NewConn(conn, c.ctx, c.fragment, c.recordFragment, c.fragmentFallbackDelay)
-	}
-	conn, err := applyTLSSpoof(conn, c.spoof, c.spoofMethod)
+	conn, err := c.clientHello.wrapConn(c.ctx, conn)
 	if err != nil {
 		return nil, err
 	}
@@ -98,22 +90,10 @@ func (c *UTLSClientConfig) SetSessionIDGenerator(generator func(clientHello []by
 }
 
 func (c *UTLSClientConfig) Clone() Config {
-	cloned := &UTLSClientConfig{
-		ctx:                   c.ctx,
-		config:                c.config.Clone(),
-		serverName:            c.serverName,
-		disableSNI:            c.disableSNI,
-		verifyServerName:      c.verifyServerName,
-		handshakeTimeout:      c.handshakeTimeout,
-		id:                    c.id,
-		fragment:              c.fragment,
-		fragmentFallbackDelay: c.fragmentFallbackDelay,
-		recordFragment:        c.recordFragment,
-		spoof:                 c.spoof,
-		spoofMethod:           c.spoofMethod,
-	}
-	cloned.SetServerName(cloned.serverName)
-	return cloned
+	cloned := *c
+	cloned.config = c.config.Clone()
+	cloned.SetServerName(c.serverName)
+	return &cloned
 }
 
 func (c *UTLSClientConfig) ECHConfigList() []byte {
@@ -147,6 +127,14 @@ func (c *utlsConnWrapper) ConnectionState() tls.ConnectionState {
 	}
 }
 
+func (c *utlsConnWrapper) HandshakeContext(ctx context.Context) error {
+	err := c.UConn.HandshakeContext(ctx)
+	if echErr, ok := errors.AsType[*utls.ECHRejectionError](err); ok {
+		return &tls.ECHRejectionError{RetryConfigList: echErr.RetryConfigList}
+	}
+	return err
+}
+
 func (c *utlsConnWrapper) Upstream() any {
 	return c.UConn
 }
@@ -170,25 +158,36 @@ func (c *utlsALPNWrapper) HandshakeContext(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		for _, extension := range c.Extensions {
-			if alpnExtension, isALPN := extension.(*utls.ALPNExtension); isALPN {
-				alpnExtension.AlpnProtocols = c.nextProtocols
-				err = c.BuildHandshakeState()
-				if err != nil {
-					return err
-				}
-				break
+		c.Extensions = common.Filter(c.Extensions, func(extension utls.TLSExtension) bool {
+			switch extension := extension.(type) {
+			case *utls.ALPNExtension:
+				extension.AlpnProtocols = c.nextProtocols
+			case *utls.ApplicationSettingsExtension:
+				extension.SupportedProtocols = common.Filter(extension.SupportedProtocols, func(protocol string) bool {
+					return slices.Contains(c.nextProtocols, protocol)
+				})
+				return len(extension.SupportedProtocols) > 0
+			case *utls.ApplicationSettingsExtensionNew:
+				extension.SupportedProtocols = common.Filter(extension.SupportedProtocols, func(protocol string) bool {
+					return slices.Contains(c.nextProtocols, protocol)
+				})
+				return len(extension.SupportedProtocols) > 0
 			}
+			return true
+		})
+		err = c.BuildHandshakeState()
+		if err != nil {
+			return err
 		}
 	}
-	return c.UConn.HandshakeContext(ctx)
+	return c.utlsConnWrapper.HandshakeContext(ctx)
 }
 
 func NewUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions) (Config, error) {
-	return newUTLSClient(ctx, logger, serverAddress, options, false)
+	return newUTLSClient(ctx, logger, serverAddress, options, false, nil, false)
 }
 
-func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions, allowEmptyServerName bool) (Config, error) {
+func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions, allowEmptyServerName bool, domainResolver *option.DomainResolveOptions, directResolver bool) (Config, error) {
 	var serverName string
 	if options.ServerName != "" {
 		serverName = options.ServerName
@@ -303,7 +302,7 @@ func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
 	} else {
 		handshakeTimeout = C.TCPTimeout
 	}
-	spoof, spoofMethod, err := parseTLSSpoofOptions(serverName, options)
+	clientHello, err := parseClientHelloOptions(serverName, options)
 	if err != nil {
 		return nil, err
 	}
@@ -312,25 +311,21 @@ func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddre
 		return nil, err
 	}
 	var config Config = &UTLSClientConfig{
-		ctx:                   ctx,
-		config:                &tlsConfig,
-		serverName:            serverName,
-		disableSNI:            options.DisableSNI,
-		verifyServerName:      options.DisableSNI && !options.Insecure,
-		handshakeTimeout:      handshakeTimeout,
-		id:                    id,
-		fragment:              options.Fragment,
-		fragmentFallbackDelay: time.Duration(options.FragmentFallbackDelay),
-		recordFragment:        options.RecordFragment,
-		spoof:                 spoof,
-		spoofMethod:           spoofMethod,
+		ctx:              ctx,
+		config:           &tlsConfig,
+		serverName:       serverName,
+		disableSNI:       options.DisableSNI,
+		verifyServerName: options.DisableSNI && !options.Insecure,
+		handshakeTimeout: handshakeTimeout,
+		id:               id,
+		clientHello:      clientHello,
 	}
 	config.SetServerName(serverName)
 	if options.ECH != nil && options.ECH.Enabled {
 		if options.Reality != nil && options.Reality.Enabled {
 			return nil, E.New("Reality is conflict with ECH")
 		}
-		config, err = parseECHClientConfig(ctx, config.(ECHCapableConfig), options)
+		config, err = parseECHClientConfig(ctx, config.(ECHCapableConfig), options, domainResolver, directResolver)
 		if err != nil {
 			return nil, err
 		}
@@ -358,15 +353,15 @@ func init() {
 	modernFingerprints := []utls.ClientHelloID{
 		utls.HelloChrome_Auto,
 		utls.HelloFirefox_Auto,
-		utls.HelloEdge_Auto,
 		utls.HelloSafari_Auto,
-		utls.HelloIOS_Auto,
 	}
 	randomFingerprint = modernFingerprints[rand.Intn(len(modernFingerprints))]
 
 	weights := utls.DefaultWeights
 	weights.TLSVersMax_Set_VersionTLS13 = 1
 	weights.FirstKeyShare_Set_CurveP256 = 0
+	weights.CurveIDs_Append_X25519 = 1
+	weights.KeyShare_Append_RandomGroups = 1
 	randomizedFingerprint = utls.HelloRandomized
 	randomizedFingerprint.Seed, _ = utls.NewPRNGSeed()
 	randomizedFingerprint.Weights = &weights

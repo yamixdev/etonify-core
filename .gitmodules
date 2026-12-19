@@ -7,6 +7,9 @@
 [submodule "clients/desktop"]
 	path = clients/desktop
 	url = https://github.com/SagerNet/sing-box-for-desktop.git
+[submodule "clients/windows"]
+	path = clients/windows
+	url = https://github.com/SagerNet/sing-box-for-windows.git
 [submodule "third_party/sing-tun"]
 	path = third_party/sing-tun
 	url = https://github.com/yamixdev/sing-tun.git

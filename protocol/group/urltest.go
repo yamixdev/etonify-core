@@ -121,10 +121,10 @@ func (s *URLTest) SelectedOutboundFailed(network string, selected adapter.Outbou
 	}
 }
 
-func (s *URLTest) References() []string {
+func (s *URLTest) References() ([]string, []string) {
 	group := s.group
 	if group == nil {
-		return nil
+		return nil, nil
 	}
 	selectedTCP, selectedUDP := group.selectedOutbounds()
 	var references []string
@@ -134,7 +134,7 @@ func (s *URLTest) References() []string {
 	if selectedUDP != nil && selectedUDP != selectedTCP {
 		references = append(references, selectedUDP.Tag())
 	}
-	return references
+	return references, nil
 }
 
 func (s *URLTest) URLTest(ctx context.Context) (map[string]uint16, error) {

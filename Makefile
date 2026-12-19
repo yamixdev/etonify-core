@@ -11,10 +11,8 @@ PARAMS = -v -trimpath -ldflags "-X 'github.com/sagernet/sing-box/constant.Versio
 MAIN_PARAMS = $(PARAMS) -tags "$(TAGS)"
 MAIN = ./cmd/sing-box
 PREFIX ?= $(shell go env GOPATH)
-SING_FFI ?= sing-ffi
-LIBBOX_FFI_CONFIG ?= ./experimental/libbox/ffi.json
 
-.PHONY: test release docs build schema
+.PHONY: test release build schema lib_android lib_apple lib_windows
 
 build:
 	export GOTOOLCHAIN=local && \
@@ -30,7 +28,7 @@ ci_build:
 	go build $(MAIN_PARAMS) $(MAIN)
 
 generate_completions:
-	go run -v --tags "$(TAGS),generate,generate_completions" $(MAIN)
+	go run -v -ldflags "$(LDFLAGS_SHARED)" --tags "$(TAGS),generate_completions" $(MAIN)
 
 schema:
 	go run -ldflags "$(LDFLAGS_SHARED)" --tags "$(TAGS)" $(MAIN) schema -o docs/schema.json
@@ -40,9 +38,6 @@ install:
 
 fmt:
 	@golangci-lint fmt
-
-fmt_docs:
-	go run ./cmd/internal/format_docs
 
 lint:
 	GOOS=linux golangci-lint run ./...
@@ -90,6 +85,9 @@ update_android_version:
 update_desktop_version:
 	go run ./cmd/internal/update_desktop_version
 
+update_windows_version:
+	go run ./cmd/internal/update_windows_version
+
 build_android:
 	cd ../sing-box-for-android && ./gradlew :app:clean :app:assembleOtherRelease :app:assembleOtherLegacyRelease && ./gradlew --stop
 
@@ -114,7 +112,7 @@ build_ios:
 	cd ../sing-box-for-apple && \
 	rm -rf build/SFI.xcarchive && \
 	xcodebuild clean -scheme SFI -derivedDataPath build/SFI.dd && \
-	xcodebuild archive -scheme SFI -configuration Release -destination 'generic/platform=iOS' -archivePath build/SFI.xcarchive -derivedDataPath build/SFI.dd -allowProvisioningUpdates | xcbeautify | grep -A 10 -e "Archive Succeeded" -e "ARCHIVE FAILED" -e "❌"
+	xcodebuild archive -skipMacroValidation -scheme SFI -configuration Release -destination 'generic/platform=iOS' -archivePath build/SFI.xcarchive -derivedDataPath build/SFI.dd -allowProvisioningUpdates | xcbeautify | grep -A 10 -e "Archive Succeeded" -e "ARCHIVE FAILED" -e "❌"
 
 upload_ios_app_store:
 	cd ../sing-box-for-apple && \
@@ -125,6 +123,7 @@ build_ios_deb:
 
 upload_ios_deb:
 	ghr --replace --draft --prerelease "v${VERSION}" ../sing-box-for-apple/build/jailbreak/"SFI-${VERSION}-iphoneos-arm64.deb"
+	ghr --replace --draft --prerelease "v${VERSION}" ../sing-box-for-apple/build/jailbreak/"SFI-${VERSION}-iphoneos-arm64e.deb"
 
 release_ios: build_ios upload_ios_app_store
 
@@ -133,7 +132,7 @@ release_ios_deb: build_ios_deb upload_ios_deb
 build_macos:
 	cd ../sing-box-for-apple && \
 	rm -rf build/SFM.xcarchive && \
-	xcodebuild archive -scheme SFM -configuration Release -archivePath build/SFM.xcarchive -derivedDataPath build/SFM.dd -allowProvisioningUpdates | xcbeautify | grep -A 10 -e "Archive Succeeded" -e "ARCHIVE FAILED" -e "❌"
+	xcodebuild archive -skipMacroValidation -scheme SFM -configuration Release -archivePath build/SFM.xcarchive -derivedDataPath build/SFM.dd -allowProvisioningUpdates | xcbeautify | grep -A 10 -e "Archive Succeeded" -e "ARCHIVE FAILED" -e "❌"
 
 upload_macos_app_store:
 	cd ../sing-box-for-apple && \
@@ -202,7 +201,7 @@ replace_macos_standalone: build_macos_pkg notarize_macos_pkg upload_macos_pkg up
 build_tvos:
 	cd ../sing-box-for-apple && \
 	rm -rf build/SFT.xcarchive && \
-	xcodebuild archive -scheme SFT -configuration Release -archivePath build/SFT.xcarchive -derivedDataPath build/SFT.dd -allowProvisioningUpdates | xcbeautify | grep -A 10 -e "Archive Succeeded" -e "ARCHIVE FAILED" -e "❌"
+	xcodebuild archive -skipMacroValidation -scheme SFT -configuration Release -archivePath build/SFT.xcarchive -derivedDataPath build/SFT.dd -allowProvisioningUpdates | xcbeautify | grep -A 10 -e "Archive Succeeded" -e "ARCHIVE FAILED" -e "❌"
 
 upload_tvos_app_store:
 	cd ../sing-box-for-apple && \
@@ -238,9 +237,6 @@ submit_app_store:
 
 release_app_store: release_ios release_tvos submit_app_store
 
-publish_app_store:
-	go run -v ./cmd/internal/app_store_connect publish_app_store $(filter-out $@,$(MAKECMDGOALS))
-
 test:
 	@go test -v ./... && \
 	cd test && \
@@ -253,34 +249,25 @@ test_stdio:
 	go mod tidy && \
 	go test -v -tags "$(TAGS_TEST),force_stdio" .
 
-lib_android:
-	go run ./cmd/internal/build_libbox -target android
+BUILD_LIBBOX = go tool sing-ffi build experimental/libbox/ffi.json \
+	--set "VERSION=$(VERSION)" --set "OUT=$(abspath $(OUT))" $(if $(TARGET),--target $(TARGET)) $(FFI_FLAGS)
 
-lib_apple:
-	go run ./cmd/internal/build_libbox -target apple
-
-lib_windows:
-	$(SING_FFI) generate --config $(LIBBOX_FFI_CONFIG) --platform-type csharp
-
-lib_android_new:
-	$(SING_FFI) generate --config $(LIBBOX_FFI_CONFIG) --platform-type android
-
-lib_apple_new:
-	$(SING_FFI) generate --config $(LIBBOX_FFI_CONFIG) --platform-type apple
-
+lib_android lib_apple lib_windows: VERSION = $(shell go run ./cmd/internal/read_tag)
+lib_android: OUT ?= $(if $(wildcard ../sing-box-for-android),../sing-box-for-android/app/libs,build/ffi)
 lib_install:
 	go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
 	go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.13
 
-docs:
-	venv/bin/mkdocs serve
+lib_android:
+	go run ./cmd/internal/build_libbox -target android
 
-publish_docs:
-	venv/bin/mkdocs gh-deploy -m "Update" --force --ignore-version --no-history
+lib_apple: OUT ?= $(if $(wildcard ../sing-box-for-apple),../sing-box-for-apple/Frameworks,build/ffi)
+lib_apple:
+	$(BUILD_LIBBOX) --platform apple
 
-docs_install:
-	python3 -m venv venv
-	source ./venv/bin/activate && pip install --force-reinstall mkdocs-material=="9.7.2" mkdocs-static-i18n=="1.2.*"
+lib_windows: OUT ?= build/ffi
+lib_windows:
+	$(BUILD_LIBBOX) --platform windows
 
 clean:
 	rm -rf bin dist sing-box

@@ -6,7 +6,10 @@ import (
 	"context"
 	"encoding/pem"
 	"net"
+	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/sagernet/cronet-go"
 	_ "github.com/sagernet/cronet-go/all"
@@ -15,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/common/dialer"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
@@ -33,12 +37,20 @@ func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.NaiveOutboundOptions](registry, C.TypeNaive, NewOutbound)
 }
 
+var (
+	_ adapter.OutboundWithMultiplex = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper  = (*Outbound)(nil)
+)
+
 type Outbound struct {
 	outbound.Adapter
-	ctx       context.Context
-	logger    logger.ContextLogger
-	client    *cronet.NaiveClient
-	uotClient *uot.Client
+	ctx          context.Context
+	logger       logger.ContextLogger
+	client       *cronet.NaiveClient
+	uotClient    *uot.Client
+	streamAccess sync.Mutex
+	streams      int
+	closeIdle    bool
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.NaiveOutboundOptions) (adapter.Outbound, error) {
@@ -72,7 +84,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if len(options.TLS.ClientKey) > 0 || options.TLS.ClientKeyPath != "" {
 		return nil, E.New("client_key is not supported on naive outbound")
 	}
-	if options.TLS.Fragment || options.TLS.RecordFragment {
+	if options.TLS.Fragment != "" {
 		return nil, E.New("fragment is not supported on naive outbound")
 	}
 	if options.TLS.KernelTx || options.TLS.KernelRx {
@@ -175,50 +187,56 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	default:
 		return nil, E.New("unknown quic congestion control: ", options.QUICCongestionControl)
 	}
+	if legacyWindow := options.QUICSessionReceiveWindow; legacyWindow != nil { //nolint:staticcheck
+		deprecated.Report(ctx, deprecated.OptionNaiveQUICSessionReceiveWindow)
+		if options.QUIC && options.ConnectionReceiveWindow == nil {
+			options.ConnectionReceiveWindow = legacyWindow
+		}
+	}
 	client, err := cronet.NewNaiveClient(cronet.NaiveClientOptions{
-		Context:                  ctx,
-		Logger:                   logger,
-		ServerAddress:            serverAddress,
-		ServerName:               serverName,
-		Username:                 options.Username,
-		Password:                 options.Password,
-		InsecureConcurrency:      options.InsecureConcurrency,
-		ExtraHeaders:             extraHeaders,
-		ReceiveWindow:            options.ReceiveWindow.Value(),
-		TrustedRootCertificates:  trustedRootCertificates,
-		Dialer:                   outboundDialer,
-		DNSResolver:              dnsResolver,
-		ECHEnabled:               echEnabled,
-		ECHConfigList:            echConfigList,
-		ECHQueryServerName:       echQueryServerName,
-		QUIC:                     options.QUIC,
-		QUICCongestionControl:    quicCongestionControl,
-		QUICSessionReceiveWindow: options.QUICSessionReceiveWindow.Value(),
+		Context:                    ctx,
+		Logger:                     logger,
+		ServerAddress:              serverAddress,
+		ServerName:                 serverName,
+		Username:                   options.Username,
+		Password:                   options.Password,
+		InsecureConcurrency:        options.InsecureConcurrency,
+		ExtraHeaders:               extraHeaders,
+		StreamReceiveWindow:        options.StreamReceiveWindow.Value(),
+		ConnectionReceiveWindow:    options.ConnectionReceiveWindow.Value(),
+		ConnectionRotationInterval: time.Duration(options.ConnectionRotationInterval),
+		TrustedRootCertificates:    trustedRootCertificates,
+		Dialer:                     outboundDialer,
+		DNSResolver:                dnsResolver,
+		ECHEnabled:                 echEnabled,
+		ECHConfigList:              echConfigList,
+		ECHQueryServerName:         echQueryServerName,
+		QUIC:                       options.QUIC,
+		QUICCongestionControl:      quicCongestionControl,
 	})
 	if err != nil {
 		return nil, err
 	}
-	var uotClient *uot.Client
 	uotOptions := common.PtrValueOrDefault(options.UDPOverTCP)
-	if uotOptions.Enabled {
-		uotClient = &uot.Client{
-			Dialer:  &naiveDialer{client},
-			Version: uotOptions.Version,
-		}
-	}
 	var networks []string
-	if uotClient != nil {
+	if uotOptions.Enabled {
 		networks = []string{N.NetworkTCP, N.NetworkUDP}
 	} else {
 		networks = []string{N.NetworkTCP}
 	}
-	return &Outbound{
-		Adapter:   outbound.NewAdapterWithDialerOptions(C.TypeNaive, tag, networks, options.DialerOptions),
-		ctx:       ctx,
-		logger:    logger,
-		client:    client,
-		uotClient: uotClient,
-	}, nil
+	outbound := &Outbound{
+		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeNaive, tag, networks, options.DialerOptions),
+		ctx:     ctx,
+		logger:  logger,
+		client:  client,
+	}
+	if uotOptions.Enabled {
+		outbound.uotClient = &uot.Client{
+			Dialer:  (*naiveDialer)(outbound),
+			Version: uotOptions.Version,
+		}
+	}
+	return outbound, nil
 }
 
 func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -238,7 +256,7 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
-		return h.client.DialEarly(ctx, destination)
+		return h.dialStream(ctx, destination)
 	case N.NetworkUDP:
 		if h.uotClient == nil {
 			return nil, E.New("UDP is not supported unless UDP over TCP is enabled")
@@ -257,18 +275,87 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	return h.uotClient.ListenPacket(ctx, destination)
 }
 
+func (h *Outbound) MultiplexEnabled() bool {
+	return true
+}
+
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {
 	h.client.CloseAllConnections()
+}
+
+func (h *Outbound) SetKeepIdleConnections(keep bool) {
+	h.streamAccess.Lock()
+	h.closeIdle = !keep
+	h.streamAccess.Unlock()
+	if !keep {
+		h.CloseIdleConnections()
+	}
+}
+
+func (h *Outbound) CloseIdleConnections() {
+	h.streamAccess.Lock()
+	defer h.streamAccess.Unlock()
+	if h.streams == 0 {
+		h.client.CloseAllConnections()
+	}
+}
+
+func (h *Outbound) dialStream(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	h.streamAccess.Lock()
+	h.streams++
+	h.streamAccess.Unlock()
+	keepSession := adapter.KeepSessionFromContext(ctx)
+	conn, err := h.client.DialEarly(ctx, destination)
+	if err != nil {
+		h.releaseStream(keepSession)
+		return nil, err
+	}
+	return &streamConn{NaiveConn: conn, onClose: func() { h.releaseStream(keepSession) }}, nil
+}
+
+func (h *Outbound) releaseStream(keepSession bool) {
+	h.streamAccess.Lock()
+	defer h.streamAccess.Unlock()
+	h.streams--
+	if h.closeIdle && !keepSession && h.streams == 0 {
+		h.client.CloseAllConnections()
+	}
 }
 
 func (h *Outbound) Client() *cronet.NaiveClient {
 	return h.client
 }
 
-type naiveDialer struct {
-	*cronet.NaiveClient
-}
+type naiveDialer Outbound
 
 func (d *naiveDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	return d.NaiveClient.DialEarly(ctx, destination)
+	return (*Outbound)(d).dialStream(ctx, destination)
+}
+
+func (d *naiveDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	return nil, os.ErrInvalid
+}
+
+type streamConn struct {
+	cronet.NaiveConn
+	closeOnce sync.Once
+	onClose   func()
+}
+
+func (c *streamConn) Close() error {
+	err := c.NaiveConn.Close()
+	c.closeOnce.Do(c.onClose)
+	return err
+}
+
+func (c *streamConn) Upstream() any {
+	return c.NaiveConn
+}
+
+func (c *streamConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *streamConn) WriterReplaceable() bool {
+	return true
 }

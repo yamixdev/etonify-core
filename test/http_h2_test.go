@@ -400,22 +400,31 @@ func TestHTTPInboundHTTP2Cleartext(t *testing.T) {
 
 	forwardRequest, err := http.NewRequest(http.MethodGet, origin.url("/hello"), nil)
 	require.NoError(t, err)
+	forwardRequest.Header.Set("User-Agent", "")
 	forwardRequest.Header.Set("Proxy-Authorization", proxyAuthorization)
 	forwardResponse, err := clientConn.RoundTrip(forwardRequest)
 	require.NoError(t, err)
+	forwardBody, err := io.ReadAll(forwardResponse.Body)
 	forwardResponse.Body.Close()
-	require.Equal(t, http.StatusBadRequest, forwardResponse.StatusCode)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, forwardResponse.StatusCode)
+	require.Equal(t, "hello", string(forwardBody))
 }
 
 func TestHTTPOutboundHTTP2Deadline(t *testing.T) {
 	_, certPem, keyPem := createSelfSignedCertificate(t, "example.org")
 	startTLSHTTPInbound(t, certPem, keyPem, nil, nil)
 	origin := newForwardOrigin(t)
-	detour, err := sTLS.NewDialerFromOptions(globalCtx, log.NewNOPFactory().Logger(), N.SystemDialer, "127.0.0.1", option.OutboundTLSOptions{
-		Enabled:         true,
-		ServerName:      "example.org",
-		CertificatePath: certPem,
-		ALPN:            []string{http2.NextProtoTLS},
+	detour, err := sTLS.NewDialerFromOptions(N.SystemDialer, sTLS.ClientOptions{
+		Context:       globalCtx,
+		Logger:        log.NewNOPFactory().Logger(),
+		ServerAddress: "127.0.0.1",
+		Options: option.OutboundTLSOptions{
+			Enabled:         true,
+			ServerName:      "example.org",
+			CertificatePath: certPem,
+			ALPN:            []string{http2.NextProtoTLS},
+		},
 	})
 	require.NoError(t, err)
 	client, err := sHTTP.NewClient(sHTTP.ClientOptions{

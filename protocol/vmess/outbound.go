@@ -28,6 +28,7 @@ func RegisterOutbound(registry *outbound.Registry) {
 }
 
 var (
+	_ adapter.IPOnlyOutbound          = (*Outbound)(nil)
 	_ adapter.OutboundWithMultiplex   = (*Outbound)(nil)
 	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
 	_ adapter.IdleConnectionKeeper    = (*Outbound)(nil)
@@ -59,7 +60,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		serverAddr: options.ServerOptions.Build(),
 	}
 	if options.TLS != nil {
-		outbound.tlsConfig, err = tls.NewClient(ctx, logger, options.Server, common.PtrValueOrDefault(options.TLS))
+		outbound.tlsConfig, err = tls.NewClientWithOptions(tls.ClientOptions{
+			Context:        ctx,
+			Logger:         logger,
+			ServerAddress:  options.Server,
+			Options:        common.PtrValueOrDefault(options.TLS),
+			DomainResolver: options.DomainResolver,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -157,6 +164,10 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		scope.Add(h.multiplexDialer.Close)
 	}
 	return nil
+}
+
+func (h *Outbound) IPOnly(metadata *adapter.InboundContext) bool {
+	return metadata.Network == N.NetworkUDP && h.multiplexDialer == nil && h.packetAddr && !metadata.UDPConnect
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {

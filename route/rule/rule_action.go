@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/sniff"
 	"github.com/sagernet/sing-box/common/tlsspoof"
 	C "github.com/sagernet/sing-box/constant"
@@ -19,7 +18,6 @@ import (
 	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 
 	"github.com/miekg/dns"
 )
@@ -39,13 +37,12 @@ func newRuleActionRouteOptions(options option.RawRouteOptionsActionOptions) (Rul
 		UDPTimeout:                time.Duration(options.UDPTimeout),
 		TLSFragment:               options.TLSFragment,
 		TLSFragmentFallbackDelay:  time.Duration(options.TLSFragmentFallbackDelay),
-		TLSRecordFragment:         options.TLSRecordFragment,
 		TLSSpoof:                  spoof,
 		TLSSpoofMethod:            spoofMethod,
 	}, nil
 }
 
-func NewRuleAction(ctx context.Context, logger logger.ContextLogger, action option.RuleAction) (adapter.RuleAction, error) {
+func NewRuleAction(logger logger.ContextLogger, action option.RuleAction) (adapter.RuleAction, error) {
 	switch action.Action {
 	case "":
 		return nil, nil
@@ -73,28 +70,6 @@ func NewRuleAction(ctx context.Context, logger logger.ContextLogger, action opti
 			Outbound:               action.BypassOptions.Outbound,
 			RuleActionRouteOptions: routeOptions,
 		}, nil
-	case C.RuleActionTypeDirect:
-		directDialer, err := dialer.New(ctx, option.DialerOptions{
-			AbstractDialerOptions: action.DirectOptions.AbstractDialerOptions,
-		}, false)
-		if err != nil {
-			return nil, err
-		}
-		var description string
-		descriptions := action.DirectOptions.Descriptions()
-		switch len(descriptions) {
-		case 0:
-		case 1:
-			description = F.ToString("(", descriptions[0], ")")
-		case 2:
-			description = F.ToString("(", descriptions[0], ",", descriptions[1], ")")
-		default:
-			description = F.ToString("(", descriptions[0], ",", descriptions[1], ",...)")
-		}
-		return &RuleActionDirect{
-			Dialer:      directDialer,
-			description: description,
-		}, nil
 	case C.RuleActionTypeReject:
 		return &RuleActionReject{
 			Method: action.RejectOptions.Method,
@@ -111,6 +86,7 @@ func NewRuleAction(ctx context.Context, logger logger.ContextLogger, action opti
 		return sniffAction, sniffAction.build()
 	case C.RuleActionTypeResolve:
 		return &RuleActionResolve{
+			RouteOnly:              action.ResolveOptions.RouteOnly,
 			Server:                 action.ResolveOptions.Server,
 			Timeout:                time.Duration(action.ResolveOptions.Timeout),
 			Strategy:               C.DomainStrategy(action.ResolveOptions.Strategy),
@@ -226,15 +202,12 @@ type RuleActionRouteOptions struct {
 	OverrideAddress           M.Socksaddr
 	OverridePort              uint16
 	NetworkStrategy           *C.NetworkStrategy
-	NetworkType               []C.InterfaceType
-	FallbackNetworkType       []C.InterfaceType
 	FallbackDelay             time.Duration
 	UDPDisableDomainUnmapping bool
 	UDPConnect                bool
 	UDPTimeout                time.Duration
-	TLSFragment               bool
+	TLSFragment               option.TLSFragment
 	TLSFragmentFallbackDelay  time.Duration
-	TLSRecordFragment         bool
 	TLSSpoof                  string
 	TLSSpoofMethod            tlsspoof.Method
 }
@@ -258,12 +231,6 @@ func (r *RuleActionRouteOptions) Descriptions() []string {
 	if r.NetworkStrategy != nil {
 		descriptions = append(descriptions, F.ToString("network-strategy=", r.NetworkStrategy))
 	}
-	if r.NetworkType != nil {
-		descriptions = append(descriptions, F.ToString("network-type=", strings.Join(common.Map(r.NetworkType, C.InterfaceType.String), ",")))
-	}
-	if r.FallbackNetworkType != nil {
-		descriptions = append(descriptions, F.ToString("fallback-network-type=", strings.Join(common.Map(r.FallbackNetworkType, C.InterfaceType.String), ",")))
-	}
 	if r.FallbackDelay > 0 {
 		descriptions = append(descriptions, F.ToString("fallback-delay=", r.FallbackDelay.String()))
 	}
@@ -276,14 +243,11 @@ func (r *RuleActionRouteOptions) Descriptions() []string {
 	if r.UDPTimeout > 0 {
 		descriptions = append(descriptions, "udp-timeout")
 	}
-	if r.TLSFragment {
-		descriptions = append(descriptions, "tls-fragment")
+	if r.TLSFragment != "" {
+		descriptions = append(descriptions, "tls-fragment="+string(r.TLSFragment))
 	}
-	if r.TLSFragmentFallbackDelay > 0 {
+	if r.TLSFragment == C.TLSFragmentSegment && r.TLSFragmentFallbackDelay > 0 {
 		descriptions = append(descriptions, F.ToString("tls-fragment-fallback-delay=", r.TLSFragmentFallbackDelay.String()))
-	}
-	if r.TLSRecordFragment {
-		descriptions = append(descriptions, "tls-record-fragment")
 	}
 	if r.TLSSpoof != "" {
 		descriptions = append(descriptions, F.ToString("tls-spoof=", r.TLSSpoof))
@@ -395,19 +359,6 @@ func (r *RuleActionDNSRouteOptions) String() string {
 	return F.ToString("route-options(", strings.Join(descriptions, ","), ")")
 }
 
-type RuleActionDirect struct {
-	Dialer      N.Dialer
-	description string
-}
-
-func (r *RuleActionDirect) Type() string {
-	return C.RuleActionTypeDirect
-}
-
-func (r *RuleActionDirect) String() string {
-	return "direct" + r.description
-}
-
 var (
 	ErrReset = E.New("connection reset")
 	ErrDrop  = E.New("packet dropped")
@@ -512,8 +463,6 @@ type RuleActionSniff struct {
 	StreamSniffers []sniff.StreamSniffer
 	PacketSniffers []sniff.PacketSniffer
 	Timeout        time.Duration
-	// Deprecated
-	OverrideDestination bool
 }
 
 func (r *RuleActionSniff) Type() string {
@@ -534,6 +483,10 @@ func (r *RuleActionSniff) build() error {
 			r.PacketSniffers = append(r.PacketSniffers, sniff.DomainNameQuery)
 		case C.ProtocolSTUN:
 			r.PacketSniffers = append(r.PacketSniffers, sniff.STUNMessage)
+		case C.ProtocolWireGuard:
+			r.PacketSniffers = append(r.PacketSniffers, sniff.WireGuard)
+		case C.ProtocolTailscaleDisco:
+			r.PacketSniffers = append(r.PacketSniffers, sniff.TailscaleDisco)
 		case C.ProtocolBitTorrent:
 			r.StreamSniffers = append(r.StreamSniffers, sniff.BitTorrent)
 			r.PacketSniffers = append(r.PacketSniffers, sniff.UTP)
@@ -566,6 +519,7 @@ func (r *RuleActionSniff) String() string {
 }
 
 type RuleActionResolve struct {
+	RouteOnly              bool
 	Server                 string
 	Timeout                time.Duration
 	Strategy               C.DomainStrategy
@@ -583,6 +537,9 @@ func (r *RuleActionResolve) String() string {
 	var options []string
 	if r.Server != "" {
 		options = append(options, r.Server)
+	}
+	if r.RouteOnly {
+		options = append(options, "route_only")
 	}
 	if r.Strategy != C.DomainStrategyAsIS {
 		options = append(options, F.ToString(option.DomainStrategy(r.Strategy)))

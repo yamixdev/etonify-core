@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/sagernet/sing-box/daemon"
-	"github.com/sagernet/sing-box/experimental/libbox"
+	"github.com/sagernet/sing-box/experimental/libbox/etonify"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 

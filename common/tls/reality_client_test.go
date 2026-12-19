@@ -223,4 +223,3 @@ func TestRealityClientHandshake_MinClientVer_Rejection(t *testing.T) {
 	_, err = realityClient.Client(clientConn)
 	require.Error(t, err)
 }
-

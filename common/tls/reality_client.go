@@ -27,18 +27,16 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/debug"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
-	"github.com/sagernet/sing/common/ntp"
+	M "github.com/sagernet/sing/common/metadata"
 	aTLS "github.com/sagernet/sing/common/tls"
 
 	utls "github.com/metacubex/utls"
 	"golang.org/x/crypto/hkdf"
-	"golang.org/x/net/http2"
 )
 
 var _ ConfigCompat = (*RealityClientConfig)(nil)
@@ -49,13 +47,6 @@ type RealityClientConfig struct {
 	publicKey []byte
 	shortID   [8]byte
 	spiderX   string
-}
-
-// IsReality reports the transport profile without exposing Reality internals.
-// Optional transports can use this marker while remaining buildable without
-// the with_utls tag.
-func (e *RealityClientConfig) IsReality() bool {
-	return true
 }
 
 func NewRealityClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions) (Config, error) {
@@ -70,7 +61,7 @@ func newRealityClient(ctx context.Context, logger logger.ContextLogger, serverAd
 		return nil, E.New("spoof is unsupported in reality")
 	}
 
-	uClient, err := newUTLSClient(ctx, logger, serverAddress, options, allowEmptyServerName)
+	uClient, err := newUTLSClient(ctx, logger, serverAddress, options, allowEmptyServerName, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -91,13 +82,7 @@ func newRealityClient(ctx context.Context, logger logger.ContextLogger, serverAd
 		return nil, E.New("invalid short_id")
 	}
 
-	var config Config = &RealityClientConfig{
-		ctx:       ctx,
-		uClient:   uClient.(*UTLSClientConfig),
-		publicKey: publicKey,
-		shortID:   shortID,
-		spiderX:   options.Reality.SpiderX,
-	}
+	var config Config = &RealityClientConfig{ctx, uClient.(*UTLSClientConfig), publicKey, shortID, options.Reality.SpiderX}
 	if options.KernelRx || options.KernelTx {
 		if !C.IsLinux {
 			return nil, E.New("kTLS is only supported on Linux")
@@ -145,49 +130,40 @@ func (e *RealityClientConfig) Client(conn net.Conn) (Conn, error) {
 }
 
 func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn) (aTLS.Conn, error) {
-	verifier := &realityVerifier{
-		serverName: e.uClient.ServerName(),
-	}
-	uConfig := e.uClient.config.Clone()
-	uConfig.InsecureSkipVerify = true
-	uConfig.SessionTicketsDisabled = true
-	uConfig.VerifyPeerCertificate = verifier.VerifyPeerCertificate
-	uConn := utls.UClient(conn, uConfig, e.uClient.id)
-	verifier.UConn = uConn
-	err := uConn.BuildHandshakeState()
+	conn, err := e.uClient.clientHello.wrapConn(ctx, conn)
 	if err != nil {
 		return nil, err
 	}
-
-	if len(uConfig.NextProtos) > 0 {
-		for _, extension := range uConn.Extensions {
-			if alpnExtension, isALPN := extension.(*utls.ALPNExtension); isALPN {
-				alpnExtension.AlpnProtocols = uConfig.NextProtos
-				break
-			}
-		}
-		err = uConn.BuildHandshakeState()
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	hello := uConn.HandshakeState.Hello
-	hello.SessionId = make([]byte, 32)
-	copy(hello.Raw[39:], hello.SessionId)
-
+	uConfig := e.uClient.config.Clone()
 	var nowTime time.Time
 	if uConfig.Time != nil {
 		nowTime = uConfig.Time()
 	} else {
 		nowTime = time.Now()
 	}
+	verifier := &realityVerifier{
+		serverName:  e.uClient.ServerName(),
+		rootCAs:     uConfig.RootCAs,
+		currentTime: nowTime,
+	}
+	uConfig.InsecureSkipVerify = true
+	uConfig.SessionTicketsDisabled = true
+	uConfig.VerifyPeerCertificate = verifier.VerifyPeerCertificate
+	uConn := utls.UClient(conn, uConfig, e.uClient.id)
+	verifier.UConn = uConn
+	err = uConn.BuildHandshakeState()
+	if err != nil {
+		return nil, err
+	}
 
-	// Match Xray-core v26 client version for compatibility with modern REALITY servers
+	hello := uConn.HandshakeState.Hello
+	hello.SessionId = make([]byte, 32)
+	copy(hello.Raw[39:], hello.SessionId)
+
+	// Preserve Etonify’s Xray-compatible client version.
 	hello.SessionId[0] = 26
 	hello.SessionId[1] = 9
 	hello.SessionId[2] = 9
-	hello.SessionId[3] = 0
 	binary.BigEndian.PutUint32(hello.SessionId[4:], uint32(nowTime.Unix()))
 	copy(hello.SessionId[8:], e.shortID[:])
 	if debug.Enabled {
@@ -202,9 +178,6 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 		return nil, E.New("nil KeyShareKeys")
 	}
 	ecdheKey := keyShareKeys.Ecdhe
-	if ecdheKey == nil {
-		ecdheKey = keyShareKeys.MlkemEcdhe
-	}
 	if ecdheKey == nil {
 		return nil, E.New("nil ecdheKey")
 	}
@@ -238,36 +211,13 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
 		fmt.Printf("REALITY Conn.Verified: %v\n", verifier.verified)
 	}
 
+	clientConn := &realityClientConnWrapper{uConn}
 	if !verifier.verified {
-		go realityClientFallback(e.ctx, uConn, e.uClient.ServerName(), e.uClient.id, e.spiderX)
-		return nil, E.New("reality verification failed")
+		go realityClientFallback(e.ctx, e.HandshakeTimeout(), clientConn, e.uClient.ServerName(), e.uClient.id, e.spiderX)
+		return nil, errRealityVerificationFailed
 	}
 
-	return &realityClientConnWrapper{uConn}, nil
-}
-
-func realityClientFallback(ctx context.Context, uConn net.Conn, serverName string, fingerprint utls.ClientHelloID, spiderX string) {
-	defer uConn.Close()
-	client := &http.Client{
-		Transport: &http2.Transport{
-			DialTLSContext: func(ctx context.Context, network, addr string, config *tls.Config) (net.Conn, error) {
-				return uConn, nil
-			},
-			TLSClientConfig: &tls.Config{
-				Time:    ntp.TimeFuncFromContext(ctx),
-				RootCAs: adapter.RootPoolFromContext(ctx),
-			},
-		},
-	}
-	request, _ := http.NewRequest("GET", realityClientFallbackURL(serverName, spiderX), nil)
-	request.Header.Set("User-Agent", fingerprint.Client)
-	request.AddCookie(&http.Cookie{Name: "padding", Value: strings.Repeat("0", mRand.Intn(32)+30)})
-	response, err := client.Do(request)
-	if err != nil {
-		return
-	}
-	_, _ = io.Copy(io.Discard, response.Body)
-	response.Body.Close()
+	return clientConn, nil
 }
 
 func realityClientFallbackURL(serverName string, spiderX string) string {
@@ -281,21 +231,73 @@ func realityClientFallbackURL(serverName string, spiderX string) string {
 	return requestURL + "/" + spiderX
 }
 
+func (e *RealityClientConfig) IsReality() bool { return true }
+
+func realityClientFallback(ctx context.Context, timeout time.Duration, uConn Conn, serverName string, fingerprint utls.ClientHelloID, spiderX string) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	defer uConn.Close()
+	stop := context.AfterFunc(ctx, func() {
+		uConn.Close()
+	})
+	defer stop()
+	serverAddress := M.ParseSocksaddrHostPort(serverName, 443)
+	host := serverAddress.AddrString()
+	if serverAddress.IsIPv6() {
+		host = "[" + host + "]"
+	}
+	request, err := http.NewRequestWithContext(ctx, "GET", realityClientFallbackURL(host, spiderX), nil)
+	if err != nil {
+		return
+	}
+	request.Header.Set("User-Agent", fingerprint.Client)
+	request.AddCookie(&http.Cookie{Name: "padding", Value: strings.Repeat("0", mRand.Intn(32)+30)})
+	var protocols http.Protocols
+	if uConn.ConnectionState().NegotiatedProtocol == "h2" {
+		protocols.SetHTTP2(true)
+		protocols.SetUnencryptedHTTP2(true)
+	} else {
+		protocols.SetHTTP1(true)
+	}
+	transport := http.Transport{
+		Protocols: &protocols,
+		DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+			return uConn, nil
+		},
+	}
+	clientConn, err := transport.NewClientConn(ctx, "https", serverAddress.String())
+	if err != nil {
+		return
+	}
+	defer clientConn.Close()
+	response, err := clientConn.RoundTrip(request)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, response.Body)
+	response.Body.Close()
+}
+
 func (e *RealityClientConfig) Clone() Config {
 	return &RealityClientConfig{
-		ctx:       e.ctx,
-		uClient:   e.uClient.Clone().(*UTLSClientConfig),
-		publicKey: e.publicKey,
-		shortID:   e.shortID,
-		spiderX:   e.spiderX,
+		e.ctx,
+		e.uClient.Clone().(*UTLSClientConfig),
+		e.publicKey,
+		e.shortID,
+		e.spiderX,
 	}
 }
 
 type realityVerifier struct {
 	*utls.UConn
-	serverName string
-	authKey    []byte
-	verified   bool
+	serverName  string
+	rootCAs     *x509.CertPool
+	currentTime time.Time
+	authKey     []byte
+	verified    bool
 }
 
 func (c *realityVerifier) VerifyPeerCertificate(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
@@ -310,6 +312,8 @@ func (c *realityVerifier) VerifyPeerCertificate(rawCerts [][]byte, verifiedChain
 		}
 	}
 	opts := x509.VerifyOptions{
+		Roots:         c.rootCAs,
+		CurrentTime:   c.currentTime,
 		DNSName:       c.serverName,
 		Intermediates: x509.NewCertPool(),
 	}

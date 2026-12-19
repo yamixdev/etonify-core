@@ -19,7 +19,7 @@ const (
 )
 
 var (
-	routeRuleActionKeys = jsonFieldNames(reflect.TypeFor[_RuleAction](), reflect.TypeFor[RouteActionOptions]())
+	routeRuleActionKeys = jsonFieldNames(reflect.TypeFor[_RuleAction](), reflect.TypeFor[legacyRouteActionOptions]())
 	dnsRuleActionKeys   = jsonFieldNames(reflect.TypeFor[_DNSRuleAction](), reflect.TypeFor[DNSRouteActionOptions](), reflect.TypeFor[DNSEvaluateActionOptions]())
 )
 
@@ -65,12 +65,12 @@ func hasAnyJSONKey(ctx context.Context, content []byte, keys ...string) (bool, e
 
 func inspectRouteRuleAction(ctx context.Context, content []byte) (string, RouteActionOptions, error) {
 	var rawAction _RuleAction
-	err := json.UnmarshalContext(ctx, content, &rawAction)
+	err := json.UnmarshalContext(context.Background(), content, &rawAction)
 	if err != nil {
 		return "", RouteActionOptions{}, err
 	}
 	var routeOptions RouteActionOptions
-	err = json.UnmarshalContext(ctx, content, &routeOptions)
+	err = json.UnmarshalContext(context.Background(), content, (*_RouteActionOptions)(&routeOptions))
 	if err != nil {
 		return "", RouteActionOptions{}, err
 	}
@@ -110,8 +110,7 @@ func appendJSONFieldNames(fieldMap map[string]struct{}, fieldType reflect.Type) 
 	if fieldType.Kind() != reflect.Struct {
 		return
 	}
-	for i := range fieldType.NumField() {
-		field := fieldType.Field(i)
+	for field := range fieldType.Fields() {
 		tagValue := field.Tag.Get("json")
 		tagName, _, _ := strings.Cut(tagValue, ",")
 		if tagName == "-" {

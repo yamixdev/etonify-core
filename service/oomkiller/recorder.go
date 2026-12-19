@@ -130,7 +130,6 @@ type eventRecord struct {
 	MemoryLimit      uint64        `json:"memoryLimit,omitempty"`
 	TriggerBytes     uint64        `json:"triggerBytes,omitempty"`
 	ArmedBytes       uint64        `json:"armedBytes,omitempty"`
-	ResumeBytes      uint64        `json:"resumeBytes,omitempty"`
 	ReportOnly       bool          `json:"reportOnly,omitempty"`
 	Connections      int           `json:"connections,omitempty"`
 	Sequence         int           `json:"seq,omitempty"`
@@ -206,6 +205,34 @@ func (r *Recorder) Close() error {
 	}
 	r.releaseDraftLocked()
 	return os.RemoveAll(r.draftPath)
+}
+
+func (r *Recorder) Relocate(basePath string) {
+	r.snapshotAccess.Lock()
+	defer r.snapshotAccess.Unlock()
+	r.access.Lock()
+	defer r.access.Unlock()
+	if basePath == r.basePath {
+		return
+	}
+	if r.draftCreated {
+		r.releaseDraftLocked()
+		os.RemoveAll(r.draftPath)
+		r.draftCreated = false
+	}
+	r.basePath = basePath
+	r.draftPath = filepath.Join(basePath, DraftDirectoryName)
+	r.carriedState = nil
+	r.hasRow = false
+	r.denseUntil = time.Time{}
+	r.previousGCCycles = 0
+	r.snapshotSequence = 0
+	r.automaticSnapshots = 0
+	r.lastSnapshotAt = make(map[string]time.Time)
+	r.status = ReportStatus{StartedAt: time.Now()}
+	if r.started && !r.closed {
+		PromoteDraft(basePath, r.acceptDraft)
+	}
 }
 
 func (r *Recorder) releaseDraftLocked() {
@@ -288,7 +315,6 @@ func (r *Recorder) instanceStarted(config timerConfig, thresholds pressureThresh
 		MemoryLimit:  config.memoryLimit,
 		TriggerBytes: thresholds.trigger,
 		ArmedBytes:   thresholds.armed,
-		ResumeBytes:  thresholds.resume,
 		ReportOnly:   config.killerDisabled,
 	})
 	return carriedState

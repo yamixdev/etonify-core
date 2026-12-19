@@ -19,6 +19,7 @@ func NewAttachedService(ctx context.Context) *StartedService {
 	s.startedAt = time.Now()
 	instance.urlTestHistoryStorage.SetExternallyManaged(true)
 	instance.urlTestHistoryStorage.AddSelectionUpdateHook(s.urlTestSubscriber)
+	s.defaultLogLevel = instance.logFactory.Level()
 	if instance.clashMode != nil {
 		instance.clashMode.AddUpdateHook(s.clashModeSubscriber)
 	}

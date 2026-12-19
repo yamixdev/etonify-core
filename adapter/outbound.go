@@ -31,6 +31,11 @@ type OutboundWithMultiplex interface {
 	MultiplexEnabled() bool
 }
 
+type IPOnlyOutbound interface {
+	Outbound
+	IPOnly(metadata *InboundContext) bool
+}
+
 type FlowOutbound interface {
 	Outbound
 	tun.Port
@@ -56,5 +61,5 @@ type IdleConnectionKeeper interface {
 }
 
 type Referrer interface {
-	References() []string
+	References() (outbounds []string, dnsServers []string)
 }

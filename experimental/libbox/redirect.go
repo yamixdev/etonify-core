@@ -24,7 +24,6 @@ type autoRedirectOptions struct {
 	AutoRedirectInputMark    uint32                 `json:"auto_redirect_input_mark,omitempty"`
 	AutoRedirectOutputMark   uint32                 `json:"auto_redirect_output_mark,omitempty"`
 	AutoRedirectResetMark    uint32                 `json:"auto_redirect_reset_mark,omitempty"`
-	AutoRedirectTProxyMark   uint32                 `json:"auto_redirect_tproxy_mark,omitempty"`
 	AutoRedirectNFQueue      uint16                 `json:"auto_redirect_nfqueue,omitempty"`
 	ExcludeMPTCP             bool                   `json:"exclude_mptcp,omitempty"`
 	Inet4LoopbackAddress     []netip.Addr           `json:"inet4_loopback_address,omitempty"`
@@ -52,14 +51,13 @@ func encodeAutoRedirectOptions(options adapter.AutoRedirectOptions) ([]byte, err
 		Inet4Address:             tunOptions.Inet4Address,
 		Inet6Address:             tunOptions.Inet6Address,
 		MTU:                      tunOptions.MTU,
-		DNSMode:                  tunOptions.DNSMode,
+		DNSMode:                  tunOptions.DNSModeOrDefault(),
 		DNSAddress:               tunOptions.DNSAddress,
 		IPRoute2TableIndex:       tunOptions.IPRoute2TableIndex,
 		IPRoute2RuleIndex:        tunOptions.IPRoute2RuleIndex,
 		AutoRedirectInputMark:    tunOptions.AutoRedirectInputMark,
 		AutoRedirectOutputMark:   tunOptions.AutoRedirectOutputMark,
 		AutoRedirectResetMark:    tunOptions.AutoRedirectResetMark,
-		AutoRedirectTProxyMark:   tunOptions.AutoRedirectTProxyMark,
 		AutoRedirectNFQueue:      tunOptions.AutoRedirectNFQueue,
 		ExcludeMPTCP:             tunOptions.ExcludeMPTCP,
 		Inet4LoopbackAddress:     tunOptions.Inet4LoopbackAddress,
@@ -103,7 +101,6 @@ func decodeAutoRedirectOptions(content []byte) (*tun.Options, string, uint16, er
 		AutoRedirectInputMark:    options.AutoRedirectInputMark,
 		AutoRedirectOutputMark:   options.AutoRedirectOutputMark,
 		AutoRedirectResetMark:    options.AutoRedirectResetMark,
-		AutoRedirectTProxyMark:   options.AutoRedirectTProxyMark,
 		AutoRedirectNFQueue:      options.AutoRedirectNFQueue,
 		ExcludeMPTCP:             options.ExcludeMPTCP,
 		Inet4LoopbackAddress:     options.Inet4LoopbackAddress,

@@ -14,8 +14,6 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
-	"github.com/sagernet/sing-box/experimental/libbox/internal/procfs"
-	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/service/powerreport"
 	tun "github.com/sagernet/sing-tun"
@@ -29,7 +27,6 @@ var _ adapter.PlatformInterface = (*platformInterfaceWrapper)(nil)
 
 type platformInterfaceWrapper struct {
 	iif                    PlatformInterface
-	useProcFS              bool
 	networkManager         adapter.NetworkManager
 	powerManager           *powerreport.Manager
 	myTunName              string
@@ -64,17 +61,14 @@ func (w *platformInterfaceWrapper) OpenInterface(options *tun.Options, platformO
 	if len(options.IncludeAndroidUser) > 0 {
 		return nil, E.New("platform: unsupported android_user option")
 	}
-	routeRanges, err := options.BuildAutoRouteRanges(true)
+	tunOptions, err := newTunOptions(options, platformOptions)
 	if err != nil {
 		return nil, err
 	}
-	tunFd, err := w.iif.OpenTun(&tunOptions{options, routeRanges, platformOptions})
+	tunFd, err := w.iif.OpenTun(tunOptions)
 	if err != nil {
 		return nil, err
 	}
-	defer func(fd int) {
-		_ = closeFd(fd)
-	}(int(tunFd))
 	options.Name, err = getTunnelName(tunFd)
 	if err != nil {
 		return nil, E.Cause(err, "query tun name")
@@ -126,12 +120,12 @@ func (w *platformInterfaceWrapper) UsePlatformNetworkInterfaces() bool {
 }
 
 func (w *platformInterfaceWrapper) NetworkInterfaces() ([]adapter.NetworkInterface, error) {
-	interfaceIterator, err := w.iif.GetInterfaces()
+	rawInterfaces, err := w.iif.GetInterfaces()
 	if err != nil {
 		return nil, err
 	}
 	var interfaces []adapter.NetworkInterface
-	for _, netInterface := range iteratorToArray[*NetworkInterface](interfaceIterator) {
+	for _, netInterface := range rawInterfaces {
 		w.defaultInterfaceAccess.Lock()
 		// (GOOS=windows) SA4006: this value of `isDefault` is never used
 		// Why not used?
@@ -143,13 +137,13 @@ func (w *platformInterfaceWrapper) NetworkInterfaces() ([]adapter.NetworkInterfa
 				Index:     int(netInterface.Index),
 				MTU:       int(netInterface.MTU),
 				Name:      netInterface.Name,
-				Addresses: common.Map(iteratorToArray[string](netInterface.Addresses), netip.MustParsePrefix),
+				Addresses: common.Map(netInterface.Addresses, netip.MustParsePrefix),
 				Flags:     linkFlags(uint32(netInterface.Flags)),
 			},
 			Type:             C.InterfaceType(netInterface.Type),
-			DNSServers:       iteratorToArray[string](netInterface.DNSServer),
-			DNSSearchDomains: iteratorToArray[string](netInterface.DNSSearchDomain),
-			Gateways: common.Filter(common.Map(iteratorToArray[string](netInterface.Gateway), func(it string) netip.Addr {
+			DNSServers:       netInterface.DNSServer,
+			DNSSearchDomains: netInterface.DNSSearchDomain,
+			Gateways: common.Filter(common.Map(netInterface.Gateway, func(it string) netip.Addr {
 				gateway, _ := netip.ParseAddr(it)
 				return gateway.Unmap().WithZone("")
 			}), netip.Addr.IsValid),
@@ -165,6 +159,10 @@ func (w *platformInterfaceWrapper) NetworkInterfaces() ([]adapter.NetworkInterfa
 
 func (w *platformInterfaceWrapper) UnderNetworkExtension() bool {
 	return w.iif.UnderNetworkExtension()
+}
+
+func (w *platformInterfaceWrapper) UnderAppStore() bool {
+	return w.iif.UnderAppStore()
 }
 
 func (w *platformInterfaceWrapper) NetworkExtensionIncludeAllNetworks() bool {
@@ -184,11 +182,7 @@ func (w *platformInterfaceWrapper) UsePlatformWIFIMonitor() bool {
 }
 
 func (w *platformInterfaceWrapper) ReadWIFIState(ctx context.Context) adapter.WIFIState {
-	wifiState := w.iif.ReadWIFIState()
-	if wifiState == nil {
-		return adapter.WIFIState{}
-	}
-	return adapter.WIFIState(*wifiState)
+	return adapter.WIFIState(w.iif.ReadWIFIState())
 }
 
 func (w *platformInterfaceWrapper) UsePlatformConnectionOwnerFinder() bool {
@@ -196,38 +190,11 @@ func (w *platformInterfaceWrapper) UsePlatformConnectionOwnerFinder() bool {
 }
 
 func (w *platformInterfaceWrapper) FindConnectionOwner(request *adapter.FindConnectionOwnerRequest) (*adapter.ConnectionOwner, error) {
-	if w.useProcFS {
-		var source netip.AddrPort
-		var destination netip.AddrPort
-		sourceAddr, _ := netip.ParseAddr(request.SourceAddress)
-		source = netip.AddrPortFrom(sourceAddr, uint16(request.SourcePort))
-		destAddr, _ := netip.ParseAddr(request.DestinationAddress)
-		destination = netip.AddrPortFrom(destAddr, uint16(request.DestinationPort))
-
-		var network string
-		switch request.IpProtocol {
-		case int32(syscall.IPPROTO_TCP):
-			network = "tcp"
-		case int32(syscall.IPPROTO_UDP):
-			network = "udp"
-		default:
-			return nil, E.New("unknown protocol: ", request.IpProtocol)
-		}
-
-		uid := procfs.ResolveSocketByProcSearch(network, source, destination)
-		if uid == -1 {
-			return nil, E.New("procfs: not found")
-		}
-		return &adapter.ConnectionOwner{
-			UserId: uid,
-		}, nil
-	}
-
 	result, err := w.iif.FindConnectionOwner(request.IpProtocol, request.SourceAddress, request.SourcePort, request.DestinationAddress, request.DestinationPort)
 	if err != nil {
 		return nil, err
 	}
-	processPaths := result.processPaths
+	processPaths := result.ProcessPaths
 	if len(processPaths) == 0 && result.ProcessPath != "" {
 		processPaths = []string{result.ProcessPath}
 	}
@@ -235,7 +202,7 @@ func (w *platformInterfaceWrapper) FindConnectionOwner(request *adapter.FindConn
 		UserId:       result.UserId,
 		UserName:     result.UserName,
 		ProcessPaths: processPaths,
-		PackageNames: result.androidPackageNames,
+		PackageNames: result.AndroidPackageNames,
 	}, nil
 }
 
@@ -248,7 +215,7 @@ func (w *platformInterfaceWrapper) UsePlatformNotification() bool {
 }
 
 func (w *platformInterfaceWrapper) SendNotification(notification *adapter.Notification) error {
-	return w.iif.SendNotification((*Notification)(notification))
+	return w.iif.SendNotification(Notification(*notification))
 }
 
 func (w *platformInterfaceWrapper) CancelNotification(identifier string, typeID int32) error {
@@ -276,17 +243,15 @@ func (w *platformInterfaceWrapper) CheckPlatformShell() error {
 }
 
 func (w *platformInterfaceWrapper) OpenShellSession(user *adapter.PlatformUser, command string, environ []string, term string, rows int32, cols int32) (adapter.ShellSession, error) {
-	libboxUser := &PlatformUser{
+	libboxUser := PlatformUser{
 		Username: user.Username,
 		Uid:      int32(user.Uid),
 		Gid:      int32(user.Gid),
 		HomeDir:  user.HomeDir,
 		Shell:    user.Shell,
+		Groups:   common.Map(user.Groups, func(g int) int32 { return int32(g) }),
 	}
-	if len(user.Groups) > 0 {
-		libboxUser.SetGroups(newIterator(common.Map(user.Groups, func(g int) int32 { return int32(g) })))
-	}
-	session, err := w.iif.OpenShellSession(libboxUser, command, newIterator(environ), term, rows, cols)
+	session, err := w.iif.OpenShellSession(libboxUser, command, environ, term, rows, cols)
 	if err != nil {
 		return nil, err
 	}
@@ -314,7 +279,7 @@ func (w *platformInterfaceWrapper) UsePlatformBridge() bool {
 }
 
 func (w *platformInterfaceWrapper) CreateBridge(options adapter.BridgeOptions) (adapter.BridgeSession, error) {
-	bridgeOptions := &BridgeOptions{
+	bridgeOptions := BridgeOptions{
 		BridgeName: options.BridgeName,
 		MTU:        int32(options.MTU),
 		Interface:  options.Interface,
@@ -362,75 +327,6 @@ func (w *platformInterfaceWrapper) UsePlatformAutoRedirect() bool {
 	return w.iif.UsePlatformAutoRedirect()
 }
 
-func (w *platformInterfaceWrapper) CreateAutoRedirect(options adapter.AutoRedirectOptions) (adapter.AutoRedirectSession, error) {
-	encodedOptions, err := encodeAutoRedirectOptions(options)
-	if err != nil {
-		return nil, err
-	}
-	return w.iif.CreateAutoRedirect(encodedOptions, &autoRedirectHandlerWrapper{
-		handler:                   options.Handler,
-		listenerFileDescriptor:    options.RedirectListenerFileDescriptor,
-		routeAddressSetDescriptor: options.RouteAddressSetFileDescriptor,
-		logger:                    options.TunOptions.Logger,
-	})
-}
-
-type autoRedirectHandlerWrapper struct {
-	handler                   tun.AutoRedirectHandler
-	listenerFileDescriptor    func() (int, error)
-	routeAddressSetDescriptor func() (int, error)
-	logger                    logger.Logger
-}
-
-func (w *autoRedirectHandlerWrapper) RedirectListenerFileDescriptor() (int32, error) {
-	fd, err := w.listenerFileDescriptor()
-	if err != nil {
-		return 0, err
-	}
-	return int32(fd), nil
-}
-
-func (w *autoRedirectHandlerWrapper) RouteAddressSetFileDescriptor() (int32, error) {
-	fd, err := w.routeAddressSetDescriptor()
-	if err != nil {
-		return 0, err
-	}
-	return int32(fd), nil
-}
-
-func (w *autoRedirectHandlerWrapper) JudgeFlow(ipProtocol int32, sourceAddress string, sourcePort int32, destinationAddress string, destinationPort int32, firstPacket []byte) (int32, error) {
-	source, err := netip.ParseAddr(sourceAddress)
-	if err != nil {
-		return 0, E.Cause(err, "parse source address")
-	}
-	destination, err := netip.ParseAddr(destinationAddress)
-	if err != nil {
-		return 0, E.Cause(err, "parse destination address")
-	}
-	verdict := w.handler.JudgeFlow(
-		uint8(ipProtocol),
-		netip.AddrPortFrom(source, uint16(sourcePort)),
-		netip.AddrPortFrom(destination, uint16(destinationPort)),
-		firstPacket,
-	)
-	return int32(verdict.Action), nil
-}
-
-func (w *autoRedirectHandlerWrapper) WriteLog(level int32, message string) {
-	switch log.Level(level) {
-	case log.LevelTrace:
-		w.logger.Trace(message)
-	case log.LevelDebug:
-		w.logger.Debug(message)
-	case log.LevelInfo:
-		w.logger.Info(message)
-	case log.LevelWarn:
-		w.logger.Warn(message)
-	default:
-		w.logger.Error(message)
-	}
-}
-
 func (w *platformInterfaceWrapper) LookupUser(username string) (*adapter.PlatformUser, error) {
 	platformUser, err := w.iif.LookupUser(username)
 	if err != nil {
@@ -442,7 +338,7 @@ func (w *platformInterfaceWrapper) LookupUser(username string) (*adapter.Platfor
 		Gid:      int(platformUser.Gid),
 		HomeDir:  platformUser.HomeDir,
 		Shell:    platformUser.Shell,
-		Groups:   common.Map(iteratorToArray[int32](platformUser.Groups()), func(g int32) int { return int(g) }),
+		Groups:   common.Map(platformUser.Groups, func(g int32) int { return int(g) }),
 	}, nil
 }
 
@@ -450,13 +346,9 @@ type neighborUpdateListenerWrapper struct {
 	listener adapter.NeighborUpdateListener
 }
 
-func (w *neighborUpdateListenerWrapper) UpdateNeighborTable(entries NeighborEntryIterator) {
+func (w *neighborUpdateListenerWrapper) UpdateNeighborTable(entries []NeighborEntry) {
 	var result []adapter.NeighborEntry
-	for entries.HasNext() {
-		entry := entries.Next()
-		if entry == nil {
-			continue
-		}
+	for _, entry := range entries {
 		address, err := netip.ParseAddr(entry.Address)
 		if err != nil {
 			continue
@@ -494,8 +386,8 @@ func AvailablePort(startPort int32) (int32, error) {
 	}
 }
 
-func RandomHex(length int32) *StringBox {
+func RandomHex(length int32) string {
 	bytes := make([]byte, length)
 	common.Must1(rand.Read(bytes))
-	return wrapString(hex.EncodeToString(bytes))
+	return hex.EncodeToString(bytes)
 }

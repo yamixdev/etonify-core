@@ -9,8 +9,47 @@ import (
 
 var (
 	_ tun.FlowTracker = (*flowInterrupter)(nil)
-	_ tun.FlowTracker = multiFlowTracker(nil)
+	_ tun.FlowTracker = (*multiFlowTracker)(nil)
 )
+
+type multiFlowTracker struct {
+	access   sync.Mutex
+	trackers []tun.FlowTracker
+}
+
+func (t *multiFlowTracker) AttachFlow(handle tun.FlowHandle) {
+	t.access.Lock()
+	defer t.access.Unlock()
+	for _, tracker := range t.trackers {
+		tracker.AttachFlow(handle)
+	}
+}
+
+func (t *multiFlowTracker) CountForward(n int) {
+	for _, tracker := range t.trackers {
+		tracker.CountForward(n)
+	}
+}
+
+func (t *multiFlowTracker) CountReverse(n int) {
+	for _, tracker := range t.trackers {
+		tracker.CountReverse(n)
+	}
+}
+
+func (t *multiFlowTracker) FlowEstablished() {
+	for _, tracker := range t.trackers {
+		tracker.FlowEstablished()
+	}
+}
+
+func (t *multiFlowTracker) CloseFlow(reason tun.FlowCloseReason) {
+	t.access.Lock()
+	defer t.access.Unlock()
+	for _, tracker := range t.trackers {
+		tracker.CloseFlow(reason)
+	}
+}
 
 type flowInterrupter struct {
 	chain    []adapter.Outbound
@@ -80,37 +119,5 @@ func (t *flowInterrupter) CloseFlow(tun.FlowCloseReason) {
 	t.access.Unlock()
 	for _, remove := range removers {
 		remove()
-	}
-}
-
-type multiFlowTracker []tun.FlowTracker
-
-func (t multiFlowTracker) AttachFlow(handle tun.FlowHandle) {
-	for _, tracker := range t {
-		tracker.AttachFlow(handle)
-	}
-}
-
-func (t multiFlowTracker) CountForward(n int) {
-	for _, tracker := range t {
-		tracker.CountForward(n)
-	}
-}
-
-func (t multiFlowTracker) CountReverse(n int) {
-	for _, tracker := range t {
-		tracker.CountReverse(n)
-	}
-}
-
-func (t multiFlowTracker) FlowEstablished() {
-	for _, tracker := range t {
-		tracker.FlowEstablished()
-	}
-}
-
-func (t multiFlowTracker) CloseFlow(reason tun.FlowCloseReason) {
-	for _, tracker := range t {
-		tracker.CloseFlow(reason)
 	}
 }

@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"net"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -23,6 +24,11 @@ func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.HTTPOutboundOptions](registry, C.TypeHTTP, NewOutbound)
 }
 
+var (
+	_ adapter.OutboundWithMultiplex = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper  = (*Outbound)(nil)
+)
+
 type Outbound struct {
 	outbound.Adapter
 	logger logger.ContextLogger
@@ -35,15 +41,16 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	headers := options.Headers.Build()
-	client, err := http.NewClientWithTLS(ctx, logger, outboundDialer, options.ServerOptions, common.PtrValueOrDefault(options.TLS), http.ClientOptions{
-		Username:               options.Username,
-		Password:               options.Password,
-		Path:                   options.Path,
-		Headers:                headers,
-		Version:                http.ResolveVersion(options.Version, options.Path, headers.Get("Host")),
-		DisableVersionFallback: options.DisableVersionFallback,
-		HTTP2Options:           options.HTTP2Options,
-		HTTP3Options:           options.HTTP3Options,
+	client, err := http.NewClientWithTLS(ctx, logger, outboundDialer, options.ServerOptions, common.PtrValueOrDefault(options.TLS), options.DomainResolver, http.ClientOptions{
+		Username:                   options.Username,
+		Password:                   options.Password,
+		Path:                       options.Path,
+		Headers:                    headers,
+		Version:                    http.ResolveVersion(options.Version, options.Path, headers.Get("Host")),
+		DisableVersionFallback:     options.DisableVersionFallback,
+		ConnectionRotationInterval: time.Duration(options.ConnectionRotationInterval),
+		HTTP2Options:               options.HTTP2Options,
+		HTTP3Options:               options.HTTP3Options,
 	})
 	if err != nil {
 		return nil, err
@@ -55,8 +62,20 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}, nil
 }
 
+func (h *Outbound) MultiplexEnabled() bool {
+	return h.client.MultiplexEnabled()
+}
+
 func (h *Outbound) InterfaceUpdated(ctx context.Context) {
 	h.client.ResetConnections()
+}
+
+func (h *Outbound) SetKeepIdleConnections(keep bool) {
+	h.client.SetKeepIdleConnections(keep)
+}
+
+func (h *Outbound) CloseIdleConnections() {
+	h.client.CloseIdleConnections()
 }
 
 func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {

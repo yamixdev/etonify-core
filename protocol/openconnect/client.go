@@ -49,6 +49,9 @@ type Endpoint struct {
 	loopContext        context.Context
 	cancelLoop         context.CancelFunc
 	dnsRouter          adapter.DNSRouter
+	outboundManager    adapter.OutboundManager
+	detour             string
+	clientOptions      openconnect.ClientOptions
 	client             *openconnect.Client
 	deviceOptions      *device.Options
 	device             device.Device
@@ -73,7 +76,7 @@ type clientState struct {
 	routeSet         *netipx.IPSet
 	preferredDomains map[string]bool
 	configuration    openconnecttransport.Configuration
-	tunnelInfo       adapter.OpenConnectTunnelInfo
+	tunnelInfo       adapter.VPNTunnelInfo
 }
 
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.OpenConnectEndpointOptions) (adapter.Endpoint, error) {
@@ -114,11 +117,13 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 			system:  options.System,
 			network: service.FromContext[adapter.NetworkManager](ctx),
 		},
-		loopContext:   loopContext,
-		cancelLoop:    cancelLoop,
-		dnsRouter:     service.FromContext[adapter.DNSRouter](ctx),
-		statusUpdated: make(chan struct{}),
-		onDemand:      options.OnDemand,
+		loopContext:     loopContext,
+		cancelLoop:      cancelLoop,
+		dnsRouter:       service.FromContext[adapter.DNSRouter](ctx),
+		outboundManager: service.FromContext[adapter.OutboundManager](ctx),
+		detour:          options.Detour,
+		statusUpdated:   make(chan struct{}),
+		onDemand:        options.OnDemand,
 	}
 	openConnectEndpoint.state.Store(new(clientState))
 	success := false
@@ -190,6 +195,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
+	openConnectEndpoint.clientOptions = clientOptions
 	openConnectEndpoint.client = client
 	success = true
 	return openConnectEndpoint, nil
@@ -339,6 +345,7 @@ func (e *Endpoint) buildClientOptions(options option.OpenConnectEndpointOptions,
 		},
 		FormEntries:           formEntries,
 		Dialer:                outboundDialer,
+		ProxiedDialer:         options.Detour != "",
 		Logger:                e.logger,
 		OnTunnelConfiguration: e.handleTunnelConfiguration,
 	}, nil
@@ -371,15 +378,6 @@ func (e *Endpoint) handleTunnelConfiguration(event openconnect.TunnelConfigurati
 		e.deviceStarted = true
 	}
 	preferredDomains := buildPreferredDomains(configuration)
-	var ipv4Addresses []netip.Prefix
-	var ipv6Addresses []netip.Prefix
-	for _, address := range configuration.Addresses {
-		if address.Addr().Is4() {
-			ipv4Addresses = append(ipv4Addresses, address)
-		} else if address.Addr().Is6() {
-			ipv6Addresses = append(ipv6Addresses, address)
-		}
-	}
 	e.updateState(func(state *clientState) {
 		connectedSince := state.tunnelInfo.ConnectedSince
 		if event.Reason == openconnect.TunnelConfigurationEventInitial ||
@@ -392,16 +390,15 @@ func (e *Endpoint) handleTunnelConfiguration(event openconnect.TunnelConfigurati
 		state.routeSet = routeSet
 		state.preferredDomains = preferredDomains
 		state.configuration = configuration
-		state.tunnelInfo = adapter.OpenConnectTunnelInfo{
+		state.tunnelInfo = adapter.VPNTunnelInfo{
 			Server:         e.server,
 			Flavor:         e.flavor,
 			Transport:      state.tunnelInfo.Transport,
-			IPv4:           ipv4Addresses,
-			IPv6:           ipv6Addresses,
 			DNS:            configuration.DNS,
 			MTU:            configuration.MTU,
 			ConnectedSince: connectedSince,
 		}
+		state.tunnelInfo.SetAddresses(configuration.Addresses)
 	})
 	e.dnsTransportAccess.Lock()
 	dnsTransport := e.dnsTransport
@@ -421,6 +418,21 @@ func (e *Endpoint) updateState(update func(state *clientState)) {
 func (e *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	switch stage {
 	case adapter.StartStateInitialize:
+		if e.clientOptions.ProxiedDialer {
+			detour, loaded := e.outboundManager.Outbound(e.detour)
+			if loaded && detour.Type() == C.TypeDirect {
+				e.clientOptions.ProxiedDialer = false
+				client, err := openconnect.NewClient(e.clientOptions)
+				if err != nil {
+					return err
+				}
+				err = e.client.Close()
+				if err != nil {
+					return E.Cause(err, "close client")
+				}
+				e.client = client
+			}
+		}
 		scope.Add(func() error {
 			e.notifyStatusUpdated()
 			return nil
@@ -489,10 +501,10 @@ func (e *Endpoint) readLoop(ctx context.Context) {
 		err = e.device.WriteInboundBuffers(packetBuffers)
 		buf.ReleaseMulti(packetBuffers)
 		if err != nil {
-			err = E.Cause(err, "write packet to device")
-			e.logger.Error(err)
-			e.setTerminalError(err)
-			return
+			if E.IsCanceled(err) || ctx.Err() != nil {
+				return
+			}
+			e.logger.Debug(E.Cause(err, "write packet to device"))
 		}
 	}
 }

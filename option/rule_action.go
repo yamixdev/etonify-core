@@ -2,12 +2,12 @@ package option
 
 import (
 	"context"
-	"fmt"
-	"net/netip"
+	"math"
 	"reflect"
 	"time"
 
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/schema"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
@@ -16,10 +16,9 @@ import (
 )
 
 type _RuleAction struct {
-	Action              string                    `json:"action,omitempty" enum:"route,route-options,direct,bypass,reject,hijack-dns,sniff,resolve"`
+	Action              string                    `json:"action,omitempty" enum:"route,route-options,bypass,reject,hijack-dns,sniff,resolve"`
 	RouteOptions        RouteActionOptions        `json:"-"`
 	RouteOptionsOptions RouteOptionsActionOptions `json:"-"`
-	DirectOptions       DirectActionOptions       `json:"-"`
 	BypassOptions       RouteActionOptions        `json:"-"`
 	RejectOptions       RejectActionOptions       `json:"-"`
 	SniffOptions        RouteActionSniff          `json:"-"`
@@ -39,8 +38,6 @@ func (r RuleAction) MarshalJSON() ([]byte, error) {
 		v = r.RouteOptions
 	case C.RuleActionTypeRouteOptions:
 		v = r.RouteOptionsOptions
-	case C.RuleActionTypeDirect:
-		v = r.DirectOptions
 	case C.RuleActionTypeBypass:
 		v = r.BypassOptions
 	case C.RuleActionTypeReject:
@@ -54,14 +51,11 @@ func (r RuleAction) MarshalJSON() ([]byte, error) {
 	default:
 		return nil, E.New("unknown rule action: " + r.Action)
 	}
-	if v == nil {
-		return badjson.MarshallObjects(_RuleAction(r))
-	}
 	return badjson.MarshallObjects(_RuleAction(r), v)
 }
 
-func (r *RuleAction) UnmarshalJSON(data []byte) error {
-	err := json.Unmarshal(data, (*_RuleAction)(r))
+func (r *RuleAction) UnmarshalJSONContext(ctx context.Context, data []byte) error {
+	err := json.UnmarshalContext(ctx, data, (*_RuleAction)(r))
 	if err != nil {
 		return err
 	}
@@ -72,8 +66,6 @@ func (r *RuleAction) UnmarshalJSON(data []byte) error {
 		v = &r.RouteOptions
 	case C.RuleActionTypeRouteOptions:
 		v = &r.RouteOptionsOptions
-	case C.RuleActionTypeDirect:
-		v = &r.DirectOptions
 	case C.RuleActionTypeBypass:
 		v = &r.BypassOptions
 	case C.RuleActionTypeReject:
@@ -88,10 +80,9 @@ func (r *RuleAction) UnmarshalJSON(data []byte) error {
 		return E.New("unknown rule action: " + r.Action)
 	}
 	if v == nil {
-		// check unknown fields
-		return json.UnmarshalDisallowUnknownFields(data, &_RuleAction{})
+		return json.UnmarshalContextDisallowUnknownFields(ctx, data, &_RuleAction{})
 	}
-	err = badjson.UnmarshallExcluded(data, (*_RuleAction)(r), v)
+	err = badjson.UnmarshallExcludedContext(ctx, data, (*_RuleAction)(r), v)
 	if err != nil {
 		return err
 	}
@@ -132,9 +123,6 @@ func (r DNSRuleAction) MarshalJSON() ([]byte, error) {
 	default:
 		return nil, E.New("unknown DNS rule action: " + r.Action)
 	}
-	if v == nil {
-		return badjson.MarshallObjects(_DNSRuleAction(r))
-	}
 	return badjson.MarshallObjects(_DNSRuleAction(r), v)
 }
 
@@ -171,41 +159,87 @@ func (r *DNSRuleAction) UnmarshalJSONContext(ctx context.Context, data []byte) e
 	return nil
 }
 
-type RouteActionOptions struct {
+type _RouteActionOptions struct {
 	Outbound string `json:"outbound,omitempty" reference:"outbound"`
 	RawRouteOptionsActionOptions
+}
+
+type RouteActionOptions _RouteActionOptions
+
+type legacyRouteActionOptions struct {
+	*_RouteActionOptions
+	TLSRecordFragment bool `json:"tls_record_fragment,omitempty"`
+}
+
+func (r *RouteActionOptions) UnmarshalJSONContext(ctx context.Context, data []byte) error {
+	options := legacyRouteActionOptions{_RouteActionOptions: (*_RouteActionOptions)(r)}
+	err := json.UnmarshalContextDisallowUnknownFields(ctx, data, &options)
+	if err != nil {
+		return err
+	}
+	return r.TLSFragment.mergeRecordFragment(ctx, options.TLSRecordFragment, "tls_")
 }
 
 type RawRouteOptionsActionOptions struct {
 	OverrideAddress string `json:"override_address,omitempty"`
 	OverridePort    uint16 `json:"override_port,omitempty"`
 
-	NetworkStrategy *NetworkStrategy `json:"network_strategy,omitempty"`
-	FallbackDelay   uint32           `json:"fallback_delay,omitempty"`
+	NetworkStrategy *NetworkStrategy    `json:"network_strategy,omitempty"`
+	FallbackDelay   FallbackDelayCompat `json:"fallback_delay,omitempty"`
 
 	UDPDisableDomainUnmapping bool               `json:"udp_disable_domain_unmapping,omitempty"`
 	UDPConnect                bool               `json:"udp_connect,omitempty"`
 	UDPTimeout                badoption.Duration `json:"udp_timeout,omitempty"`
 
-	TLSFragment              bool               `json:"tls_fragment,omitempty"`
+	TLSFragment              TLSFragment        `json:"tls_fragment,omitempty"`
 	TLSFragmentFallbackDelay badoption.Duration `json:"tls_fragment_fallback_delay,omitempty"`
-	TLSRecordFragment        bool               `json:"tls_record_fragment,omitempty"`
 	TLSSpoof                 string             `json:"tls_spoof,omitempty"`
 	TLSSpoofMethod           string             `json:"tls_spoof_method,omitempty" enum:"wrong-sequence,wrong-checksum,wrong-ack,wrong-md5,wrong-timestamp"`
 }
 
+type FallbackDelayCompat badoption.Duration
+
+func (c FallbackDelayCompat) MarshalJSON() ([]byte, error) {
+	return json.Marshal(time.Duration(c).String())
+}
+
+func (c *FallbackDelayCompat) UnmarshalJSONContext(ctx context.Context, data []byte) error {
+	var valueNumber uint64
+	err := json.Unmarshal(data, &valueNumber)
+	if err == nil {
+		if valueNumber > math.MaxInt64 {
+			return E.New("fallback_delay overflow")
+		}
+		deprecated.Report(ctx, deprecated.OptionLegacyRouteOptionsFallbackDelay)
+		*c = FallbackDelayCompat(valueNumber)
+		return nil
+	}
+	return json.UnmarshalContext(ctx, data, (*badoption.Duration)(c))
+}
+
+func (c FallbackDelayCompat) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
+	return builder.Define("Duration", func() (*schema.Node, error) {
+		return schema.DurationNode(), nil
+	})
+}
+
 type RouteOptionsActionOptions RawRouteOptionsActionOptions
 
-func (r *RouteOptionsActionOptions) UnmarshalJSON(data []byte) error {
-	err := json.Unmarshal(data, (*RawRouteOptionsActionOptions)(r))
+func (r *RouteOptionsActionOptions) UnmarshalJSONContext(ctx context.Context, data []byte) error {
+	options := struct {
+		*RawRouteOptionsActionOptions
+		TLSRecordFragment bool `json:"tls_record_fragment,omitempty"`
+	}{RawRouteOptionsActionOptions: (*RawRouteOptionsActionOptions)(r)}
+	err := json.UnmarshalContextDisallowUnknownFields(ctx, data, &options)
+	if err != nil {
+		return err
+	}
+	err = r.TLSFragment.mergeRecordFragment(ctx, options.TLSRecordFragment, "tls_")
 	if err != nil {
 		return err
 	}
 	if *r == (RouteOptionsActionOptions{}) {
 		return E.New("empty route option action")
-	}
-	if r.TLSFragment && r.TLSRecordFragment {
-		return E.New("`tls_fragment` and `tls_record_fragment` are mutually exclusive")
 	}
 	return nil
 }
@@ -235,8 +269,8 @@ type AbstractDNSRouteActionOptions struct {
 
 type DNSRouteOptionsActionOptions AbstractDNSRouteActionOptions
 
-func (r *DNSRouteOptionsActionOptions) UnmarshalJSON(data []byte) error {
-	err := json.Unmarshal(data, (*AbstractDNSRouteActionOptions)(r))
+func (r *DNSRouteOptionsActionOptions) UnmarshalJSONContext(ctx context.Context, data []byte) error {
+	err := json.UnmarshalContextDisallowUnknownFields(ctx, data, (*AbstractDNSRouteActionOptions)(r))
 	if err != nil {
 		return err
 	}
@@ -244,48 +278,6 @@ func (r *DNSRouteOptionsActionOptions) UnmarshalJSON(data []byte) error {
 		return E.New("empty DNS route option action")
 	}
 	return nil
-}
-
-type DirectActionOptions struct {
-	AbstractDialerOptions
-}
-
-func (d DirectActionOptions) Descriptions() []string {
-	var descriptions []string
-	if d.BindInterface != "" {
-		descriptions = append(descriptions, "bind_interface="+d.BindInterface)
-	}
-	if d.Inet4BindAddress != nil {
-		descriptions = append(descriptions, "inet4_bind_address="+d.Inet4BindAddress.Build(netip.IPv4Unspecified()).String())
-	}
-	if d.Inet6BindAddress != nil {
-		descriptions = append(descriptions, "inet6_bind_address="+d.Inet6BindAddress.Build(netip.IPv6Unspecified()).String())
-	}
-	if d.RoutingMark != 0 {
-		descriptions = append(descriptions, "routing_mark="+fmt.Sprintf("0x%x", d.RoutingMark))
-	}
-	if d.ReuseAddr {
-		descriptions = append(descriptions, "reuse_addr")
-	}
-	if d.ConnectTimeout != 0 {
-		descriptions = append(descriptions, "connect_timeout="+time.Duration(d.ConnectTimeout).String())
-	}
-	if d.TCPFastOpen {
-		descriptions = append(descriptions, "tcp_fast_open")
-	}
-	if d.TCPMultiPath {
-		descriptions = append(descriptions, "tcp_multi_path")
-	}
-	if d.UDPFragment != nil {
-		descriptions = append(descriptions, "udp_fragment="+fmt.Sprint(*d.UDPFragment))
-	}
-	if d.DomainStrategy != DomainStrategy(C.DomainStrategyAsIS) {
-		descriptions = append(descriptions, "domain_strategy="+d.DomainStrategy.String())
-	}
-	if d.FallbackDelay != 0 {
-		descriptions = append(descriptions, "fallback_delay="+time.Duration(d.FallbackDelay).String())
-	}
-	return descriptions
 }
 
 type _RejectActionOptions struct {
@@ -303,8 +295,8 @@ func (r RejectActionOptions) MarshalJSON() ([]byte, error) {
 	return json.Marshal(_RejectActionOptions(r))
 }
 
-func (r *RejectActionOptions) UnmarshalJSON(bytes []byte) error {
-	err := json.Unmarshal(bytes, (*_RejectActionOptions)(r))
+func (r *RejectActionOptions) UnmarshalJSONContext(ctx context.Context, bytes []byte) error {
+	err := json.UnmarshalContextDisallowUnknownFields(ctx, bytes, (*_RejectActionOptions)(r))
 	if err != nil {
 		return err
 	}
@@ -323,11 +315,12 @@ func (r *RejectActionOptions) UnmarshalJSON(bytes []byte) error {
 }
 
 type RouteActionSniff struct {
-	Sniffer badoption.Listable[string] `json:"sniffer,omitempty" enum:"tls,http,quic,dns,stun,bittorrent,dtls,ssh,rdp,ntp"`
+	Sniffer badoption.Listable[string] `json:"sniffer,omitempty" enum:"tls,http,quic,dns,stun,wireguard,tailscale-disco,bittorrent,dtls,ssh,rdp,ntp"`
 	Timeout badoption.Duration         `json:"timeout,omitempty"`
 }
 
 type RouteActionResolve struct {
+	RouteOnly              bool                  `json:"route_only,omitempty"`
 	Server                 string                `json:"server,omitempty" reference:"dns_server"`
 	Timeout                badoption.Duration    `json:"timeout,omitempty"`
 	Strategy               DomainStrategy        `json:"strategy,omitempty"`
@@ -391,7 +384,6 @@ func routeActionUnion(builder schema.Builder) (*schema.Node, error) {
 	return actionUnion(builder, []actionVariant{
 		{action: C.RuleActionTypeRoute, actionOptional: true, structType: reflect.TypeFor[RouteActionOptions]()},
 		{action: C.RuleActionTypeRouteOptions, structType: reflect.TypeFor[RawRouteOptionsActionOptions]()},
-		{action: C.RuleActionTypeDirect, structType: reflect.TypeFor[DirectActionOptions]()},
 		{action: C.RuleActionTypeBypass, structType: reflect.TypeFor[RouteActionOptions]()},
 		{action: C.RuleActionTypeReject, build: rejectProperties},
 		{action: C.RuleActionTypeHijackDNS},

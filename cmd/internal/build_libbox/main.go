@@ -166,7 +166,7 @@ func buildAndroidVariant(config AndroidBuildConfig, bindTarget string) {
 	}
 
 	args = append(args, "-tags", strings.Join(config.Tags, ","))
-	args = append(args, "./experimental/libbox")
+	args = append(args, "./experimental/libbox/etonify")
 
 	command := exec.Command(build_shared.GoBinPath+"/gomobile", args...)
 	command.Stdout = os.Stdout
@@ -257,7 +257,7 @@ func buildApple() {
 	}
 
 	args = append(args, "-tags", strings.Join(tags, ","))
-	args = append(args, "./experimental/libbox")
+	args = append(args, "./experimental/libbox/etonify")
 
 	command := exec.Command(build_shared.GoBinPath+"/gomobile", args...)
 	command.Stdout = os.Stdout

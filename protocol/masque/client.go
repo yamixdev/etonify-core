@@ -107,15 +107,16 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			}
 		}
 	}
-	httpClient, err := http.NewClientWithTLS(ctx, logger, outboundDialer, options.ServerOptions, common.PtrValueOrDefault(options.TLS), http.ClientOptions{
-		Authority:              authority,
-		Username:               options.Username,
-		Password:               options.Password,
-		Headers:                headers,
-		Version:                version,
-		DisableVersionFallback: options.DisableVersionFallback,
-		HTTP2Options:           http2Options,
-		HTTP3Options:           options.HTTP3Options,
+	httpClient, err := http.NewClientWithTLS(ctx, logger, outboundDialer, options.ServerOptions, common.PtrValueOrDefault(options.TLS), options.DomainResolver, http.ClientOptions{
+		Authority:                  authority,
+		Username:                   options.Username,
+		Password:                   options.Password,
+		Headers:                    headers,
+		Version:                    version,
+		DisableVersionFallback:     options.DisableVersionFallback,
+		ConnectionRotationInterval: time.Duration(options.ConnectionRotationInterval),
+		HTTP2Options:               http2Options,
+		HTTP3Options:               options.HTTP3Options,
 	})
 	if err != nil {
 		return nil, err
@@ -136,12 +137,16 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	clientEndpoint.state.Store(&clientState{})
 	clientEndpoint.deviceOptions = newDeviceOptions(ctx, logger, clientEndpoint, options.MASQUEEndpointOptions, time.Duration(options.UDPTimeout), nil)
 	clientEndpoint.client, err = masque.NewClient(masque.ClientOptions{
-		Context:         ctx,
-		Logger:          logger,
-		HTTPClient:      httpClient,
-		Path:            options.Path,
-		AdvertiseRoutes: options.AdvertiseRoutes,
-		Handler:         clientEndpoint,
+		Context:              ctx,
+		Logger:               logger,
+		HTTPClient:           httpClient,
+		Protocol:             options.Protocol,
+		Path:                 options.Path,
+		HTTP2ConnectMode:     options.HTTP2ConnectMode,
+		OmitCapsuleContextID: options.CapsuleIncludeContextID != nil && !*options.CapsuleIncludeContextID,
+		Address:              options.Address,
+		AdvertiseRoutes:      options.AdvertiseRoutes,
+		Handler:              clientEndpoint,
 	})
 	if err != nil {
 		httpClient.Close()
@@ -207,6 +212,16 @@ func (c *ClientEndpoint) WriteInboundBuffers(packetBuffers []*buf.Buffer) error 
 	return err
 }
 
+func (c *ClientEndpoint) WaitWriteInboundBuffers(packetBuffers []*buf.Buffer) error {
+	if !c.state.Load().configured {
+		buf.ReleaseMulti(packetBuffers)
+		return nil
+	}
+	err := c.device.WaitWriteInboundBuffers(packetBuffers)
+	buf.ReleaseMulti(packetBuffers)
+	return err
+}
+
 func (c *ClientEndpoint) FrontHeadroom() int {
 	return c.device.FrontHeadroom()
 }
@@ -265,11 +280,11 @@ func (c *ClientEndpoint) DetachReturn(returnPath tun.Return) error {
 }
 
 func (c *ClientEndpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
-	return c.judgeFlow(c.ctx, c, c.state.Load().localAddresses, network, source, destination, firstPacket)
+	return c.judgeFlow(c.ctx, "", c.state.Load().localAddresses, network, source, destination, firstPacket)
 }
 
 func (c *ClientEndpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
-	c.newDNSPacket(log.ContextWithNewID(c.ctx), c, payload, source, destination, writer)
+	c.newDNSPacket(log.ContextWithNewID(c.ctx), "", payload, source, destination, writer)
 }
 
 func (c *ClientEndpoint) WritePackets(packets [][]byte) error {
@@ -295,11 +310,11 @@ func (c *ClientEndpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
 }
 
 func (c *ClientEndpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	c.newConnection(ctx, c, c.state.Load().localAddresses, conn, source, destination, onClose)
+	c.newConnection(ctx, "", c.state.Load().localAddresses, conn, source, destination, onClose)
 }
 
 func (c *ClientEndpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	c.newPacketConnection(ctx, c, c.state.Load().localAddresses, conn, source, destination, onClose)
+	c.newPacketConnection(ctx, "", c.state.Load().localAddresses, conn, source, destination, onClose)
 }
 
 func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {

@@ -63,11 +63,6 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-	case "publish_app_store":
-		err := publishAppStore(ctx, os.Args[2:])
-		if err != nil {
-			log.Fatal(err)
-		}
 	default:
 		log.Fatal("unknown action: ", os.Args[1])
 	}
@@ -277,7 +272,7 @@ func publishTestflight(ctx context.Context) error {
 		}
 		if localization.Attributes == nil || localization.Attributes.WhatsNew == nil || *localization.Attributes.WhatsNew == "" {
 			log.Info(string(platform), " ", tag, " update localization")
-			_, _, err = client.TestFlight.UpdateBetaBuildLocalization(ctx, localization.ID, common.Ptr(releaseNotes))
+			_, _, err = client.TestFlight.UpdateBetaBuildLocalization(ctx, localization.ID, new(releaseNotes))
 			if err != nil {
 				return err
 			}
@@ -385,7 +380,7 @@ func cancelAppStore(ctx context.Context, platformName string) error {
 			continue
 		}
 		log.Info(string(platform), " ", tag, " cancel review submission ", submission.ID)
-		_, _, err = client.Submission.UpdateReviewSubmission(ctx, submission.ID, nil, common.Ptr(true))
+		_, _, err = client.Submission.UpdateReviewSubmission(ctx, submission.ID, nil, new(true))
 		if err != nil {
 			return err
 		}
@@ -458,9 +453,6 @@ func submitAppStoreVersion(ctx context.Context, client *asc.Client, platform asc
 		case asc.AppStoreVersionStateWaitingForReview, asc.AppStoreVersionStateInReview:
 			log.Info(string(platform), " ", versionString, " already submitted: ", string(state))
 			return nil
-		case asc.AppStoreVersionStatePendingDeveloperRelease:
-			log.Info(string(platform), " ", versionString, " approved, run publish_app_store to release")
-			return nil
 		default:
 			return E.New(string(platform), " ", versionString, " already released: ", string(state))
 		}
@@ -468,7 +460,7 @@ func submitAppStoreVersion(ctx context.Context, client *asc.Client, platform asc
 		log.Info(string(platform), " ", versionString, " create version")
 		created, _, err := client.Apps.CreateAppStoreVersion(ctx, asc.AppStoreVersionCreateRequestAttributes{
 			Platform:      platform,
-			ReleaseType:   common.Ptr("MANUAL"),
+			ReleaseType:   new("AFTER_APPROVAL"),
 			VersionString: versionString,
 		}, appID, nil)
 		if err != nil {
@@ -489,8 +481,8 @@ func submitAppStoreVersion(ctx context.Context, client *asc.Client, platform asc
 		log.Info(string(platform), " ", versionString, " create en-US localization")
 		_, _, err = client.Apps.CreateAppStoreVersionLocalization(ctx, asc.AppStoreVersionLocalizationCreateRequestAttributes{
 			Locale:          "en-US",
-			PromotionalText: common.Ptr(appStorePromotionalText),
-			WhatsNew:        common.Ptr(appStoreWhatsNew),
+			PromotionalText: new(appStorePromotionalText),
+			WhatsNew:        new(appStoreWhatsNew),
 		}, version.ID)
 		if err != nil {
 			return err
@@ -499,8 +491,8 @@ func submitAppStoreVersion(ctx context.Context, client *asc.Client, platform asc
 		localization.Attributes.WhatsNew == nil || *localization.Attributes.WhatsNew != appStoreWhatsNew {
 		log.Info(string(platform), " ", versionString, " update en-US localization")
 		_, _, err = client.Apps.UpdateAppStoreVersionLocalization(ctx, localization.ID, &asc.AppStoreVersionLocalizationUpdateRequestAttributes{
-			PromotionalText: common.Ptr(appStorePromotionalText),
-			WhatsNew:        common.Ptr(appStoreWhatsNew),
+			PromotionalText: new(appStorePromotionalText),
+			WhatsNew:        new(appStoreWhatsNew),
 		})
 		if err != nil {
 			return err
@@ -544,7 +536,7 @@ func submitAppStoreVersion(ctx context.Context, client *asc.Client, platform asc
 	}
 	if response.StatusCode != http.StatusOK || currentBuild.Data.ID != build.ID {
 		log.Info(string(platform), " ", versionString, " attach build ", *build.Attributes.Version)
-		_, err = client.Apps.UpdateBuildForAppStoreVersion(ctx, version.ID, common.Ptr(build.ID))
+		_, err = client.Apps.UpdateBuildForAppStoreVersion(ctx, version.ID, new(build.ID))
 		if err != nil {
 			return err
 		}
@@ -590,7 +582,7 @@ func submitAppStoreVersion(ctx context.Context, client *asc.Client, platform asc
 	}
 	if submission.ID == "" {
 		log.Info(string(platform), " ", versionString, " create review submission")
-		created, _, err := client.Submission.CreateReviewSubmission(ctx, appID, common.Ptr(platform))
+		created, _, err := client.Submission.CreateReviewSubmission(ctx, appID, new(platform))
 		if err != nil {
 			return err
 		}
@@ -604,55 +596,9 @@ func submitAppStoreVersion(ctx context.Context, client *asc.Client, platform asc
 		}
 	}
 	log.Info(string(platform), " ", versionString, " submit review submission ", submission.ID)
-	_, _, err = client.Submission.UpdateReviewSubmission(ctx, submission.ID, common.Ptr(true), nil)
+	_, _, err = client.Submission.UpdateReviewSubmission(ctx, submission.ID, new(true), nil)
 	if err != nil {
 		return err
-	}
-	return nil
-}
-
-func publishAppStore(ctx context.Context, platformNames []string) error {
-	if len(platformNames) == 0 {
-		platformNames = appStorePlatforms
-	}
-	client := createClient(time.Minute)
-	for _, platformName := range platformNames {
-		platform, err := parsePlatform(platformName)
-		if err != nil {
-			return err
-		}
-		versionString, err := build_shared.ReadAppleMarketingVersion(applePath, platformDirectories[platform])
-		if err != nil {
-			return err
-		}
-		log.Info(string(platform), " ", versionString, " list versions")
-		versions, _, err := client.Apps.ListAppStoreVersionsForApp(ctx, appID, &asc.ListAppStoreVersionsQuery{
-			FilterPlatform:      []string{string(platform)},
-			FilterVersionString: []string{versionString},
-		})
-		if err != nil {
-			return err
-		}
-		if len(versions.Data) == 0 {
-			return E.New(string(platform), " ", versionString, " not found")
-		}
-		version := versions.Data[0]
-		state := *version.Attributes.AppStoreState
-		switch state {
-		case asc.AppStoreVersionStatePrepareForSubmission, asc.AppStoreVersionStateDeveloperRejected:
-			return E.New(string(platform), " ", versionString, " not submitted")
-		case asc.AppStoreVersionStateWaitingForReview, asc.AppStoreVersionStateInReview:
-			log.Warn(string(platform), " ", versionString, " waiting for review")
-			continue
-		case asc.AppStoreVersionStatePendingDeveloperRelease:
-		default:
-			return E.New(string(platform), " ", versionString, " unknown state ", string(state))
-		}
-		log.Info(string(platform), " ", versionString, " release")
-		_, _, err = client.Publishing.CreatePhasedRelease(ctx, common.Ptr(asc.PhasedReleaseStateComplete), version.ID)
-		if err != nil {
-			return err
-		}
 	}
 	return nil
 }

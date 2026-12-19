@@ -37,7 +37,6 @@ var (
 	sOOMKillerEnabled        bool
 	sOOMKillerDisabled       bool
 	sOOMMemoryLimit          int64
-	sGoMemoryLimit           int64
 	sPowerReportEnabled      bool
 	sPlatformMetadata        []byte
 )
@@ -62,12 +61,11 @@ type SetupOptions struct {
 	OomKillerEnabled        bool
 	OomKillerDisabled       bool
 	OomMemoryLimit          int64
-	GoMemoryLimit           int64
 	PowerReportEnabled      bool
 	PlatformMetadata        string
 }
 
-func applySetupOptions(options *SetupOptions) {
+func applySetupOptions(options SetupOptions) {
 	sBasePath = options.BasePath
 	sWorkingPath = options.WorkingPath
 	sTempPath = options.TempPath
@@ -89,42 +87,36 @@ func applySetupOptions(options *SetupOptions) {
 	ReloadSetupOptions(options)
 }
 
-func ReloadSetupOptions(options *SetupOptions) {
-	sOOMKillerEnabled = options.OomKillerEnabled
-	sOOMKillerDisabled = options.OomKillerDisabled
-	sOOMMemoryLimit = options.OomMemoryLimit
-	sGoMemoryLimit = options.GoMemoryLimit
+func ReloadSetupOptions(options SetupOptions) {
+	applyOOMOptions(options.OomKillerEnabled, options.OomKillerDisabled, options.OomMemoryLimit)
 	sPowerReportEnabled = options.PowerReportEnabled
 	if json.Valid([]byte(options.PlatformMetadata)) {
 		sPlatformMetadata = []byte(options.PlatformMetadata)
 	} else {
 		sPlatformMetadata = nil
 	}
-	if sOOMKillerEnabled && sOOMMemoryLimit == 0 && C.IsIos {
-		sOOMMemoryLimit = oomkiller.DefaultAppleNetworkExtensionMemoryLimit
-		debug.SetGCPercent(oomkiller.DefaultAppleNetworkExtensionGCPercent)
-	}
-	debug.SetMemoryLimit(resolveGoMemoryLimit(
-		sGoMemoryLimit,
-		sOOMKillerEnabled,
-		sOOMMemoryLimit,
-	))
 }
 
-func resolveGoMemoryLimit(goMemoryLimit int64, oomKillerEnabled bool, oomMemoryLimit int64) int64 {
-	if goMemoryLimit > 0 {
-		return goMemoryLimit
+func applyOOMOptions(enabled bool, disabled bool, limit int64) {
+	sOOMKillerEnabled = enabled
+	sOOMKillerDisabled = disabled
+	sOOMMemoryLimit = limit
+	if sOOMKillerEnabled {
+		if sOOMMemoryLimit == 0 && C.IsIos {
+			sOOMMemoryLimit = oomkiller.DefaultAppleNetworkExtensionMemoryLimit
+			debug.SetGCPercent(oomkiller.DefaultAppleNetworkExtensionGCPercent)
+		}
+		if sOOMMemoryLimit > 0 {
+			debug.SetMemoryLimit(int64(oomkiller.RuntimeMemoryLimit(uint64(sOOMMemoryLimit))))
+		} else {
+			debug.SetMemoryLimit(math.MaxInt64)
+		}
+	} else {
+		debug.SetMemoryLimit(math.MaxInt64)
 	}
-	// Preserve the historical libbox contract for older callers while allowing
-	// new clients to keep Go's soft limit independent from the process-wide OOM
-	// service. The latter measures RSS and must not be fed a Go heap budget.
-	if oomKillerEnabled && oomMemoryLimit > 0 {
-		return oomMemoryLimit * 3 / 4
-	}
-	return math.MaxInt64
 }
 
-func Setup(options *SetupOptions) error {
+func Setup(options SetupOptions) error {
 	applySetupOptions(options)
 	os.MkdirAll(sWorkingPath, 0o777)
 	os.MkdirAll(sTempPath, 0o777)

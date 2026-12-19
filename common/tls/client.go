@@ -7,8 +7,10 @@ import (
 	"net"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/sagernet/sing-box/common/badtls"
+	"github.com/sagernet/sing-box/common/tlsfragment"
 	"github.com/sagernet/sing-box/common/tlsspoof"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
@@ -19,42 +21,58 @@ import (
 	aTLS "github.com/sagernet/sing/common/tls"
 )
 
-var errMissingServerName = E.New("missing server_name or insecure=true")
+var (
+	errMissingServerName         = E.New("missing server_name or insecure=true")
+	errRealityVerificationFailed = E.New("reality verification failed")
+)
 
-func parseTLSSpoofOptions(serverName string, options option.OutboundTLSOptions) (string, tlsspoof.Method, error) {
+type clientHelloOptions struct {
+	fragment              option.TLSFragment
+	fragmentFallbackDelay time.Duration
+	spoof                 string
+	spoofMethod           tlsspoof.Method
+}
+
+func parseClientHelloOptions(serverName string, options option.OutboundTLSOptions) (clientHelloOptions, error) {
 	spoof, method, err := tlsspoof.ParseOptions(options.Spoof, options.SpoofMethod)
 	if err != nil {
-		return "", 0, err
+		return clientHelloOptions{}, err
 	}
-	if spoof == "" {
-		return "", 0, nil
+	if spoof != "" {
+		if options.DisableSNI || serverName == "" || M.ParseAddr(serverName).IsValid() {
+			return clientHelloOptions{}, E.New("`spoof` requires TLS ClientHello with SNI")
+		}
+		if strings.EqualFold(spoof, serverName) {
+			return clientHelloOptions{}, E.New("`spoof` must differ from `server_name`")
+		}
 	}
-	if options.DisableSNI || serverName == "" || M.ParseAddr(serverName).IsValid() {
-		return "", 0, E.New("`spoof` requires TLS ClientHello with SNI")
-	}
-	if strings.EqualFold(spoof, serverName) {
-		return "", 0, E.New("`spoof` must differ from `server_name`")
-	}
-	return spoof, method, nil
+	return clientHelloOptions{
+		fragment:              options.Fragment,
+		fragmentFallbackDelay: time.Duration(options.FragmentFallbackDelay),
+		spoof:                 spoof,
+		spoofMethod:           method,
+	}, nil
 }
 
-func applyTLSSpoof(conn net.Conn, spoof string, method tlsspoof.Method) (net.Conn, error) {
-	if spoof == "" {
-		return conn, nil
+func (o clientHelloOptions) wrapConn(ctx context.Context, conn net.Conn) (net.Conn, error) {
+	if o.fragment != "" {
+		fragmentConn, err := tf.NewConn(conn, ctx, o.fragment, o.fragmentFallbackDelay)
+		if err != nil {
+			return nil, err
+		}
+		conn = fragmentConn
 	}
-	return tlsspoof.NewConn(conn, method, spoof)
+	if o.spoof != "" {
+		return tlsspoof.NewConn(conn, o.spoofMethod, o.spoof)
+	}
+	return conn, nil
 }
 
-func NewDialerFromOptions(ctx context.Context, logger logger.ContextLogger, dialer N.Dialer, serverAddress string, options option.OutboundTLSOptions) (N.Dialer, error) {
-	if !options.Enabled {
+func NewDialerFromOptions(dialer N.Dialer, options ClientOptions) (N.Dialer, error) {
+	if !options.Options.Enabled {
 		return dialer, nil
 	}
-	config, err := NewClientWithOptions(ClientOptions{
-		Context:       ctx,
-		Logger:        logger,
-		ServerAddress: serverAddress,
-		Options:       options,
-	})
+	config, err := NewClientWithOptions(options)
 	if err != nil {
 		return nil, err
 	}
@@ -77,6 +95,8 @@ type ClientOptions struct {
 	Options              option.OutboundTLSOptions
 	AllowEmptyServerName bool
 	KTLSCompatible       bool
+	DomainResolver       *option.DomainResolveOptions
+	DirectResolver       bool
 }
 
 func NewClientWithOptions(options ClientOptions) (Config, error) {
@@ -85,11 +105,11 @@ func NewClientWithOptions(options ClientOptions) (Config, error) {
 	}
 	if !options.KTLSCompatible {
 		if options.Options.KernelTx {
-			options.Logger.Warn("enabling kTLS TX in current scenarios will definitely reduce performance, please checkout https://sing-box.sagernet.org/configuration/shared/tls/#kernel_tx")
+			options.Logger.Warn("enabling kTLS TX in current scenarios will definitely reduce performance, please checkout https://sing-box.sagernet.org/en/docs/configuration/shared/tls/#kernel_tx")
 		}
 	}
 	if options.Options.KernelRx {
-		options.Logger.Warn("enabling kTLS RX will definitely reduce performance, please checkout https://sing-box.sagernet.org/configuration/shared/tls/#kernel_rx")
+		options.Logger.Warn("enabling kTLS RX will definitely reduce performance, please checkout https://sing-box.sagernet.org/en/docs/configuration/shared/tls/#kernel_rx")
 	}
 	switch options.Options.Engine {
 	case "", C.TLSEngineGo:
@@ -103,9 +123,9 @@ func NewClientWithOptions(options ClientOptions) (Config, error) {
 	if options.Options.Reality != nil && options.Options.Reality.Enabled {
 		return newRealityClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
 	} else if options.Options.UTLS != nil && options.Options.UTLS.Enabled {
-		return newUTLSClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
+		return newUTLSClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName, options.DomainResolver, options.DirectResolver)
 	}
-	return newSTDClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName)
+	return newSTDClient(options.Context, options.Logger, options.ServerAddress, options.Options, options.AllowEmptyServerName, options.DomainResolver, options.DirectResolver)
 }
 
 func ClientHandshake(ctx context.Context, conn net.Conn, config Config) (Conn, error) {
@@ -148,23 +168,36 @@ func (d *defaultDialer) ListenPacket(ctx context.Context, destination M.Socksadd
 }
 
 func (d *defaultDialer) DialTLSContext(ctx context.Context, destination M.Socksaddr) (Conn, error) {
-	return d.dialContext(ctx, destination, true)
+	tlsConn, err := d.dialContext(ctx, destination, d.config)
+	if err == nil {
+		return tlsConn, nil
+	}
+	var echErr *tls.ECHRejectionError
+	if !errors.As(err, &echErr) || len(echErr.RetryConfigList) == 0 {
+		return nil, err
+	}
+	retryConfig := d.config.Clone()
+	echTarget := retryConfig
+	if kTLSConfig, isKTLS := echTarget.(*KTLSClientConfig); isKTLS {
+		echTarget = kTLSConfig.Config
+	}
+	echConfig, isECH := echTarget.(ECHCapableConfig)
+	if !isECH {
+		return nil, err
+	}
+	echConfig.SetECHConfigList(echErr.RetryConfigList)
+	return d.dialContext(ctx, destination, retryConfig)
 }
 
-func (d *defaultDialer) dialContext(ctx context.Context, destination M.Socksaddr, echRetry bool) (Conn, error) {
+func (d *defaultDialer) dialContext(ctx context.Context, destination M.Socksaddr, config Config) (Conn, error) {
 	conn, err := d.dialer.DialContext(ctx, N.NetworkTCP, destination)
 	if err != nil {
 		return nil, err
 	}
-	tlsConn, err := aTLS.ClientHandshake(ctx, conn, d.config)
+	tlsConn, err := aTLS.ClientHandshake(ctx, conn, config)
 	if err != nil {
-		conn.Close()
-		var echErr *tls.ECHRejectionError
-		if echRetry && errors.As(err, &echErr) && len(echErr.RetryConfigList) > 0 {
-			if echConfig, isECH := d.config.(ECHCapableConfig); isECH {
-				echConfig.SetECHConfigList(echErr.RetryConfigList)
-				return d.dialContext(ctx, destination, false)
-			}
+		if !errors.Is(err, errRealityVerificationFailed) {
+			conn.Close()
 		}
 		return nil, err
 	}

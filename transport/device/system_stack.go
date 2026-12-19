@@ -13,21 +13,17 @@ var _ Device = (*systemStackDevice)(nil)
 
 type systemStackDevice struct {
 	*systemDevice
-	stackDevice *stackDevice
+	stackDevice  *stackDevice
+	stackStarted bool
 }
 
 func newSystemStackDevice(options Options) (*systemStackDevice, error) {
-	system, err := newSystemDevice(options)
-	if err != nil {
-		return nil, err
-	}
 	stackDevice, err := newStackDevice(options)
 	if err != nil {
-		system.Close()
 		return nil, err
 	}
 	return &systemStackDevice{
-		systemDevice: system,
+		systemDevice: newSystemDevice(options),
 		stackDevice:  stackDevice,
 	}, nil
 }
@@ -38,12 +34,14 @@ func (d *systemStackDevice) SetPacketWriter(writer PacketWriter) {
 }
 
 func (d *systemStackDevice) Start() error {
-	err := d.stackDevice.Start()
-	if err != nil {
-		return err
+	if !d.stackStarted {
+		err := d.stackDevice.Start()
+		if err != nil {
+			return err
+		}
+		d.stackStarted = true
 	}
-	err = d.systemDevice.Start()
-	return err
+	return d.systemDevice.Start()
 }
 
 func (d *systemStackDevice) UpdateConfiguration(configuration Configuration) error {
@@ -54,11 +52,27 @@ func (d *systemStackDevice) UpdateConfiguration(configuration Configuration) err
 	return d.stackDevice.UpdateConfiguration(configuration)
 }
 
-func (d *systemStackDevice) WriteInboundBuffers(packetBuffers []*buf.Buffer) error {
-	return d.systemDevice.processInboundBuffers(packetBuffers, d.writeBuffers)
+func (d *systemStackDevice) IsLocalAddress(address netip.Addr) bool {
+	return d.stackDevice.IsLocalAddress(address)
 }
 
-func (d *systemStackDevice) writeBuffers(packetBuffers []*buf.Buffer) error {
+func (d *systemStackDevice) PathMTU(destination netip.Addr) uint32 {
+	return d.stackDevice.memoryTun.PathMTU(destination)
+}
+
+func (d *systemStackDevice) WriteInboundBuffers(packetBuffers []*buf.Buffer) error {
+	return d.systemDevice.processInboundBuffers(packetBuffers, func(unconsumedBuffers []*buf.Buffer) error {
+		return d.writeBuffers(unconsumedBuffers, d.stackDevice.writeBuffers)
+	})
+}
+
+func (d *systemStackDevice) WaitWriteInboundBuffers(packetBuffers []*buf.Buffer) error {
+	return d.systemDevice.processInboundBuffers(packetBuffers, func(unconsumedBuffers []*buf.Buffer) error {
+		return d.writeBuffers(unconsumedBuffers, d.stackDevice.waitWriteBuffers)
+	})
+}
+
+func (d *systemStackDevice) writeBuffers(packetBuffers []*buf.Buffer, writeStackBuffers func(packetBuffers []*buf.Buffer) error) error {
 	addresses := d.systemDevice.configurationAddresses()
 	runStart := 0
 	runUsesSystemDevice := false
@@ -77,7 +91,7 @@ func (d *systemStackDevice) writeBuffers(packetBuffers []*buf.Buffer) error {
 			if runUsesSystemDevice {
 				err = d.systemDevice.writeBuffers(packetBuffers[runStart:i])
 			} else {
-				err = d.stackDevice.writeBuffers(packetBuffers[runStart:i])
+				err = writeStackBuffers(packetBuffers[runStart:i])
 			}
 			writeErr = E.Errors(writeErr, err)
 			runStart = i
@@ -92,7 +106,7 @@ func (d *systemStackDevice) writeBuffers(packetBuffers []*buf.Buffer) error {
 	if runUsesSystemDevice {
 		return E.Errors(writeErr, d.systemDevice.writeBuffers(packetBuffers[runStart:]))
 	}
-	return E.Errors(writeErr, d.stackDevice.writeBuffers(packetBuffers[runStart:]))
+	return E.Errors(writeErr, writeStackBuffers(packetBuffers[runStart:]))
 }
 
 func packetDestination(packet []byte) netip.Addr {
